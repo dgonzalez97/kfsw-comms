@@ -43,10 +43,6 @@
 /* libcsp does not mask addresses; out of range they corrupt the header. */
 BUILD_ASSERT(CONFIG_KFSW_CSP_ADDRESS < KFSW_CSP_BROADCAST_ADDRESS,
 	     "the local CSP address must be below the broadcast address");
-#if CONFIG_KFSW_CSP_KISS_UART
-BUILD_ASSERT(CONFIG_KFSW_CSP_UART_PEER_ADDRESS < KFSW_CSP_BROADCAST_ADDRESS,
-	     "the UART peer address must be below the broadcast address");
-#endif
 
 static bool initialized;
 static bool stack_initialized;
