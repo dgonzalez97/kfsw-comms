@@ -329,7 +329,6 @@ static void get_info_at(size_t index, struct kfsw_uart_info *info)
 	info->interface_name = interface != NULL ? interface->name : config->interface_name;
 	info->node = config->address;
 	info->prefix_length = config->prefix_length;
-	info->peer = CONFIG_KFSW_CSP_UART_PEER_ADDRESS;
 
 	if (interface != NULL) {
 		info->tx_packets = interface->tx;

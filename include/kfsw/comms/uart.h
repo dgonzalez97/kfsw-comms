@@ -27,7 +27,6 @@ struct kfsw_uart_info {
 	const char *interface_name;
 	uint16_t node;
 	uint16_t prefix_length;
-	uint16_t peer;
 	uint32_t tx_packets;
 	uint32_t rx_packets;
 	uint32_t tx_errors;

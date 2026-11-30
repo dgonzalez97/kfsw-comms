@@ -135,15 +135,6 @@ config KFSW_CSP_UART_INTERRUPT_DRIVEN
 	  this to avoid overruns in libcsp's polling Zephyr USART backend. Native
 	  PTY profiles continue to use libcsp's USART integration directly.
 
-config KFSW_CSP_UART_PEER_ADDRESS
-	int "CSP node on the other end of the UART link"
-	depends on KFSW_CSP_KISS_UART
-	range 1 30 if KFSW_CSP_VERSION_1
-	range 1 16382
-	default 1
-	help
-	  Node pinged by `uart test`. Set it separately from the local address.
-
 config KFSW_CSP_UART_CODEC
 	bool "Packet codec on a KISS interface"
 	depends on KFSW_CSP_KISS_UART
