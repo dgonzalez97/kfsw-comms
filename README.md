@@ -118,11 +118,19 @@ The optional last number is the link-layer next hop, and direct routes store
 keeps it and shows it.
 
 At startup K-FSW registers the interfaces, rejects a table longer than the
-parser's 99 characters, runs `csp_rtable_check()`, checks the table size and
-then loads it. An unknown interface or a bad entry fails initialization, and if
+parser's 99 characters, runs a strict syntax check
+(`kfsw_csp_route_table_syntax_check()`), then `csp_rtable_check()`, checks the
+table size and then loads it. The strict check accepts only
+`addr[/mask] NAME[ via]` entries separated by commas, with unsigned decimal
+numbers inside this CSP version's address and netmask limits. It rejects a
+negative netmask, an out-of-range via address and text after an entry, all of
+which libcsp's own parser lets through. Both checks must count the same entries. An unknown interface or a bad entry fails initialization, and if
 the loaded table doesn't match the checked one the table is cleared.
 
-Routes can't be changed at runtime or saved. `kfsw_csp_route_table_check()`
+Routes can't be changed while the router runs. The application can replace
+the compiled table with `kfsw_csp_route_table_apply()` after initialization and
+before the router starts; K-FSW uses this for the stored `route_table`
+parameter, which takes effect at the next boot. `kfsw_csp_route_table_check()`
 checks a table without loading it, and `kfsw_csp_visit_routes()` lists the
 routes.
 

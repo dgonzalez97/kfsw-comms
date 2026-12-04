@@ -229,6 +229,17 @@ const char *kfsw_csp_error_name(uint8_t code);
 const char *kfsw_csp_can_error_name(uint8_t code);
 
 /**
+ * @brief Strict syntax check of a route table, without resolving interfaces.
+ *
+ * Unsigned decimal fields only, within this CSP version's address and netmask
+ * limits; "addr[/mask] NAME[ via]" entries separated by commas; nothing else.
+ *
+ * @retval CSP_ERR_NONE and the entry count on success.
+ * @retval CSP_ERR_INVAL for malformed text; CSP_ERR_NOMEM for too many entries.
+ */
+int kfsw_csp_route_table_syntax_check(const char *table, size_t *entry_count);
+
+/**
  * @brief Check a route table without applying it.
  *
  * Returns 0 when the table is well formed, -ENETDOWN when CSP has not been

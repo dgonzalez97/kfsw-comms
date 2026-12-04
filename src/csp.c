@@ -66,6 +66,100 @@ static void configure_loopback_address(void)
 	csp_if_lo.addr = CONFIG_KFSW_CSP_ADDRESS;
 }
 
+/* Parse an unsigned decimal with no sign and no overflow; advance *cursor. */
+static bool parse_number(const char **cursor, unsigned int limit, unsigned int *value)
+{
+	const char *p = *cursor;
+	unsigned int result = 0U;
+
+	if (*p < '0' || *p > '9') {
+		return false;
+	}
+	while (*p >= '0' && *p <= '9') {
+		unsigned int digit = (unsigned int)(*p - '0');
+
+		if (result > (limit - digit) / 10U) {
+			return false;
+		}
+		result = result * 10U + digit;
+		p++;
+	}
+	*cursor = p;
+	*value = result;
+	return true;
+}
+
+static bool name_char(char c)
+{
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+	       c == '_';
+}
+
+/*
+ * Strict syntax of libcsp's CIDR table, checked before libcsp parses it. libcsp's
+ * sscanf parser accepts a negative netmask, an unchecked via address and trailing
+ * text after an entry; this rejects them. Entries: "addr[/mask] NAME[ via]",
+ * separated by commas, single spaces between fields.
+ */
+int kfsw_csp_route_table_syntax_check(const char *table, size_t *entry_count)
+{
+	const unsigned int max_node = csp_id_get_max_nodeid();
+	const unsigned int host_bits = csp_id_get_host_bits();
+	const char *p = table;
+	size_t entries = 0U;
+
+	if (table == NULL ||
+	    strnlen(table, KFSW_CSP_ROUTE_TABLE_MAX_LENGTH + 1U) >
+		    KFSW_CSP_ROUTE_TABLE_MAX_LENGTH ||
+	    table[0] == '\0') {
+		return CSP_ERR_INVAL;
+	}
+	for (;;) {
+		unsigned int number;
+		size_t name_length = 0U;
+
+		if (!parse_number(&p, max_node, &number)) {
+			return CSP_ERR_INVAL;
+		}
+		if (*p == '/') {
+			p++;
+			if (!parse_number(&p, host_bits, &number)) {
+				return CSP_ERR_INVAL;
+			}
+		}
+		if (*p++ != ' ') {
+			return CSP_ERR_INVAL;
+		}
+		while (name_char(*p)) {
+			p++;
+			name_length++;
+		}
+		if (name_length == 0U || name_length >= CSP_IFLIST_NAME_MAX) {
+			return CSP_ERR_INVAL;
+		}
+		if (*p == ' ') {
+			p++;
+			if (!parse_number(&p, max_node, &number)) {
+				return CSP_ERR_INVAL;
+			}
+		}
+		entries++;
+		if (*p == '\0') {
+			break;
+		}
+		if (*p++ != ',') {
+			return CSP_ERR_INVAL;
+		}
+	}
+	if (entries >= CONFIG_CSP_RTABLE_SIZE) {
+		return CSP_ERR_NOMEM;
+	}
+	if (entry_count != NULL) {
+		*entry_count = entries;
+	}
+	return CSP_ERR_NONE;
+}
+
 static int check_route_table(const char *route_table, size_t *entry_count)
 {
 	int entries;
@@ -75,9 +169,19 @@ static int check_route_table(const char *route_table, size_t *entry_count)
 		return CSP_ERR_INVAL;
 	}
 
+	size_t strict_entries;
+	int strict = kfsw_csp_route_table_syntax_check(route_table, &strict_entries);
+
+	if (strict != CSP_ERR_NONE) {
+		return strict;
+	}
 	entries = csp_rtable_check(route_table);
 	if (entries < 0) {
 		return entries;
+	}
+	/* Both parsers must agree on what the text holds. */
+	if ((size_t)entries != strict_entries) {
+		return CSP_ERR_INVAL;
 	}
 	/*
 	 * The pinned CIDR table clamps its insertion index, so a table that uses every
