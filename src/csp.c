@@ -76,12 +76,14 @@ static bool parse_number(const char **cursor, unsigned int limit, unsigned int *
 		return false;
 	}
 	while (*p >= '0' && *p <= '9') {
-		unsigned int digit = (unsigned int)(*p - '0');
+		/* Widened, so neither the multiplication nor a digit above a small
+		 * limit (CSP 1's 5 host bits) can wrap past the check. */
+		uint64_t next = ((uint64_t)result * 10U) + (uint64_t)(*p - '0');
 
-		if (result > (limit - digit) / 10U) {
+		if (next > limit) {
 			return false;
 		}
-		result = result * 10U + digit;
+		result = (unsigned int)next;
 		p++;
 	}
 	*cursor = p;
