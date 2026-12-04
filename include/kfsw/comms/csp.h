@@ -14,6 +14,14 @@
 extern "C" {
 #endif
 
+struct csp_packet_s;
+/**
+ * Actual ingress of a received packet, valid until the caller frees it.
+ * Call only for packets returned by csp_read/csp_recvfrom, after CSP security
+ * checks. Returns NULL when unknown. Never resolves the reverse route.
+ */
+const char *kfsw_csp_packet_ingress(const struct csp_packet_s *packet);
+
 /**
  * @brief Print every packet the router receives and every packet this node sends.
  *

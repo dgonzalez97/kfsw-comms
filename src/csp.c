@@ -27,6 +27,8 @@
 #include <csp/csp_iflist.h>
 #include <csp/csp_interface.h>
 #include <csp/csp_rtable.h>
+#include <csp/arch/csp_time.h>
+#include <inttypes.h>
 #include <csp/interfaces/csp_if_lo.h>
 
 #include <kfsw/platform/time.h>
@@ -43,6 +45,55 @@
 /* libcsp does not mask addresses; out of range they corrupt the header. */
 BUILD_ASSERT(CONFIG_KFSW_CSP_ADDRESS < KFSW_CSP_BROADCAST_ADDRESS,
 	     "the local CSP address must be below the broadcast address");
+
+/* libcsp uses a fixed buffer pool. Every routed receive, including LOOP,
+ * replaces that buffer's provenance before delivery. No live entry is evicted.
+ */
+static struct {
+	const csp_packet_t *packet;
+	const char *interface;
+} ingress[CSP_BUFFER_COUNT];
+static struct k_spinlock ingress_lock;
+
+void csp_input_hook(csp_iface_t *iface, csp_packet_t *packet)
+{
+	k_spinlock_key_t key = k_spin_lock(&ingress_lock);
+	size_t free_entry = ARRAY_SIZE(ingress);
+
+	for (size_t i = 0U; i < ARRAY_SIZE(ingress); i++) {
+		if (ingress[i].packet == packet) {
+			free_entry = i;
+			break;
+		}
+		if (ingress[i].packet == NULL && free_entry == ARRAY_SIZE(ingress)) {
+			free_entry = i;
+		}
+	}
+	if (free_entry < ARRAY_SIZE(ingress)) {
+		ingress[free_entry].packet = packet;
+		ingress[free_entry].interface = iface->name;
+	}
+	k_spin_unlock(&ingress_lock, key);
+	csp_print_packet(
+		"INP: S %u, D %u, Dp %u, Sp %u, Pr %u, Fl 0x%02X, Sz %" PRIu16 " VIA: %s, Tms %u\n",
+		packet->id.src, packet->id.dst, packet->id.dport, packet->id.sport, packet->id.pri,
+		packet->id.flags, packet->length, iface->name, csp_get_ms());
+}
+
+const char *kfsw_csp_packet_ingress(const csp_packet_t *packet)
+{
+	const char *interface = NULL;
+	k_spinlock_key_t key = k_spin_lock(&ingress_lock);
+
+	for (size_t i = 0U; packet != NULL && i < ARRAY_SIZE(ingress); i++) {
+		if (ingress[i].packet == packet) {
+			interface = ingress[i].interface;
+			break;
+		}
+	}
+	k_spin_unlock(&ingress_lock, key);
+	return interface;
+}
 
 static bool initialized;
 static bool stack_initialized;
