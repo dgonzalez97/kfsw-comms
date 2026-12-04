@@ -11,6 +11,10 @@ if(CONFIG_KFSW_CSP)
         list(APPEND kfsw_comms_sources src/uart.c)
     endif()
 
+    if(CONFIG_KFSW_CSP_UART_IRQ_TRANSPORT)
+        list(APPEND kfsw_comms_sources src/uart_irq.c)
+    endif()
+
     if(CONFIG_KFSW_CSP_UART_CODEC)
         list(APPEND kfsw_comms_sources src/uart_codec.c)
         set_property(SOURCE

@@ -17,9 +17,13 @@
 #include <kfsw/comms/uart.h>
 
 #include "uart_internal.h"
+#if CONFIG_KFSW_CSP_UART_IRQ_TRANSPORT
+#include "uart_irq.h"
+#else
+#define KFSW_UART_IRQ_RX_CHUNK_SIZE 32U
+#endif
 
 #define KFSW_UART_TEST_PAYLOAD_SIZE 128U
-#define KFSW_UART_IRQ_RX_CHUNK_SIZE 32U
 #define KFSW_CSP_KISS_UARTS_COMPAT kfsw_csp_kiss_uarts
 
 struct kfsw_uart_config {
@@ -37,6 +41,9 @@ struct kfsw_uart_context {
 #if CONFIG_KFSW_CSP_UART_INTERRUPT_DRIVEN
 	csp_iface_t interrupt_interface;
 	csp_kiss_interface_data_t kiss_data;
+#if CONFIG_KFSW_CSP_UART_IRQ_TRANSPORT
+	struct kfsw_uart_irq transport;
+#endif
 #endif
 };
 
@@ -174,6 +181,8 @@ static int configure_device(const struct kfsw_uart_config *config)
 }
 
 #if CONFIG_KFSW_CSP_UART_INTERRUPT_DRIVEN
+#if !CONFIG_KFSW_CSP_UART_IRQ_TRANSPORT
+/* Before B042: polled TX in the caller, RX fed to the KISS decoder in the ISR. */
 static int interrupt_tx(void *driver_data, const uint8_t *data, size_t data_length)
 {
 	struct kfsw_uart_context *context = driver_data;
@@ -212,6 +221,7 @@ static void interrupt_rx(const struct device *device, void *user_data)
 		}
 	} while (received > 0);
 }
+#endif
 
 static int open_interrupt(struct kfsw_uart_context *context)
 {
@@ -220,8 +230,18 @@ static int open_interrupt(struct kfsw_uart_context *context)
 	context->interrupt_interface.name = context->config->interface_name;
 	context->interrupt_interface.addr = context->config->address;
 	context->interrupt_interface.netmask = context->config->prefix_length;
-	context->interrupt_interface.driver_data = context;
 	context->interrupt_interface.interface_data = &context->kiss_data;
+
+#if CONFIG_KFSW_CSP_UART_IRQ_TRANSPORT
+	result = kfsw_uart_irq_open(&context->transport, context->config->device,
+				    &context->interrupt_interface);
+	if (result != 0) {
+		return CSP_ERR_DRIVER;
+	}
+
+	csp_iflist_add(&context->interrupt_interface);
+#else
+	context->interrupt_interface.driver_data = context;
 	context->kiss_data.tx_func = interrupt_tx;
 
 	result = uart_irq_callback_user_data_set(context->config->device, interrupt_rx, context);
@@ -233,7 +253,7 @@ static int open_interrupt(struct kfsw_uart_context *context)
 	if (result != CSP_ERR_NONE) {
 		return result;
 	}
-
+#endif
 	context->interface = &context->interrupt_interface;
 	uart_irq_err_enable(context->config->device);
 	uart_irq_rx_enable(context->config->device);
@@ -337,6 +357,21 @@ static void get_info_at(size_t index, struct kfsw_uart_info *info)
 		info->rx_errors = interface->rx_error;
 		info->dropped_packets = interface->drop;
 		info->frame_errors = interface->frame;
+#if CONFIG_KFSW_CSP_UART_IRQ_TRANSPORT
+		struct kfsw_uart_irq *transport = &uart_contexts[index].transport;
+
+		info->tx_admitted = (uint32_t)atomic_get(&transport->admitted);
+		info->tx_completed = (uint32_t)atomic_get(&transport->completed);
+		info->tx_rejected = (uint32_t)atomic_get(&transport->rejected);
+		info->tx_failed = (uint32_t)atomic_get(&transport->failed);
+		info->tx_last_error = (int32_t)atomic_get(&transport->last_error);
+		info->tx_errors += info->tx_failed;
+		info->rx_errors += (uint32_t)atomic_get(&transport->rx_errors);
+		info->rx_passes = (uint32_t)atomic_get(&transport->rx_batches);
+		info->rx_last_error = (int32_t)atomic_get(&transport->rx_last_error);
+		info->rx_irq_max_us = (uint32_t)atomic_get(&transport->rx_irq_max_us);
+		info->rx_irq_over_budget = (uint32_t)atomic_get(&transport->rx_irq_over_budget);
+#endif
 	}
 }
 

@@ -21,7 +21,7 @@ struct kfsw_uart_info {
 	/** Receiver opened successfully, independently of codec-worker health. */
 	bool receiver_opened;
 	/** Idle-inclusive wrapping progress; freezes on a stalled polling receiver.
-	 * Zero before open or for interrupt-driven RX.
+	 * For interrupt-driven RX, counts deferred worker batches.
 	 */
 	uint32_t rx_passes;
 	const char *interface_name;
@@ -33,6 +33,27 @@ struct kfsw_uart_info {
 	uint32_t rx_errors;
 	uint32_t dropped_packets;
 	uint32_t frame_errors;
+	/** Whole frames admitted by the interrupt transport; not wire completions. */
+	uint32_t tx_admitted;
+	/** Frames whose final stop bit has completed according to the UART driver. */
+	uint32_t tx_completed;
+	/** Whole-frame admission refusals, including full queues and lock contention. */
+	uint32_t tx_rejected;
+	/** Admitted frames failed by a hardware error or completion deadline. */
+	uint32_t tx_failed;
+	/** Last asynchronous TX failure as a negative errno; zero before failure.
+	 * TX remains disabled until reboot after such a failure. The
+	 * UART info snapshot adds tx_failed to its tx_errors copy; CSP interface
+	 * tx_error is unchanged. Read tx_rejected independently of CSP error
+	 * propagation. These additional counters are zero on the libcsp polling backend.
+	 */
+	int32_t tx_last_error;
+	/** Fatal uart_poll_in error; RX stays masked until reboot. */
+	int32_t rx_last_error;
+	/** Largest measured RX notification time, excluding TX service, in us. */
+	uint32_t rx_irq_max_us;
+	/** RX notifications exceeding the configured provisional ISR budget. */
+	uint32_t rx_irq_over_budget;
 };
 
 typedef bool (*kfsw_uart_visitor_t)(const struct kfsw_uart_info *uart_info, void *context);
