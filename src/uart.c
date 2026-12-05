@@ -375,11 +375,13 @@ static void get_info_at(size_t index, struct kfsw_uart_info *info)
 	}
 }
 
-void kfsw_uart_get_info(struct kfsw_uart_info *info)
+int kfsw_uart_get_info(struct kfsw_uart_info *info)
 {
-	if (info != NULL) {
-		get_info_at(0U, info);
+	if (info == NULL) {
+		return -EINVAL;
 	}
+	get_info_at(0U, info);
+	return 0;
 }
 
 void kfsw_uart_visit(kfsw_uart_visitor_t visitor, void *context)

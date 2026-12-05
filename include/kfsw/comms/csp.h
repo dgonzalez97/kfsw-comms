@@ -194,8 +194,8 @@ int kfsw_csp_init(void);
 /** Start the CSP router thread. */
 int kfsw_csp_start(void);
 
-/** Copy the current local CSP identity information. */
-void kfsw_csp_get_info(struct kfsw_csp_info *info);
+/** Copy the current local CSP identity information. Returns 0, or -EINVAL when @p info is NULL. */
+int kfsw_csp_get_info(struct kfsw_csp_info *info);
 
 /**
  * @brief Call @p visitor for each registered interface, under libcsp's lock.
@@ -224,8 +224,9 @@ void kfsw_csp_visit_routes(kfsw_csp_route_visitor_t visitor, void *context);
  */
 int kfsw_csp_route_lookup(uint16_t address, struct kfsw_csp_route_info *info);
 
-/** Copy libcsp's error counters. Safe before initialization; they read zero. */
-void kfsw_csp_get_counters(struct kfsw_csp_counters *counters);
+/** Copy libcsp's error counters. Safe before initialization; they read zero. Returns 0, or -EINVAL
+ * when @p counters is NULL. */
+int kfsw_csp_get_counters(struct kfsw_csp_counters *counters);
 
 /** Clear the error counters. */
 void kfsw_csp_clear_counters(void);

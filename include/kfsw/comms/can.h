@@ -64,8 +64,10 @@ int kfsw_can_open(void);
 
 /**
  * @brief Read the CAN configuration and interface state.
+ *
+ * Returns 0, or -EINVAL when @p info is NULL.
  */
-void kfsw_can_get_info(struct kfsw_can_info *info);
+int kfsw_can_get_info(struct kfsw_can_info *info);
 
 /**
  * @brief Check whether a bitrate is supported.

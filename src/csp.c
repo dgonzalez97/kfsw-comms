@@ -405,10 +405,10 @@ int kfsw_csp_start(void)
 	return CSP_ERR_NONE;
 }
 
-void kfsw_csp_get_info(struct kfsw_csp_info *info)
+int kfsw_csp_get_info(struct kfsw_csp_info *info)
 {
 	if (info == NULL) {
-		return;
+		return -EINVAL;
 	}
 
 	info->address = CONFIG_KFSW_CSP_ADDRESS;
@@ -420,6 +420,7 @@ void kfsw_csp_get_info(struct kfsw_csp_info *info)
 	info->free_buffers = initialized ? csp_buffer_remaining() : 0;
 	info->libcsp = KFSW_LIBCSP_REVISION;
 	info->protocol = csp_conf.version;
+	return 0;
 }
 
 void kfsw_csp_visit_interfaces(kfsw_csp_interface_visitor_t visitor, void *context)
@@ -576,10 +577,10 @@ uint8_t kfsw_csp_get_rdp_trace(void)
 	return csp_dbg_rdp_print;
 }
 
-void kfsw_csp_get_counters(struct kfsw_csp_counters *counters)
+int kfsw_csp_get_counters(struct kfsw_csp_counters *counters)
 {
 	if (counters == NULL) {
-		return;
+		return -EINVAL;
 	}
 
 	counters->buffer_out = csp_dbg_buffer_out;
@@ -589,6 +590,7 @@ void kfsw_csp_get_counters(struct kfsw_csp_counters *counters)
 	counters->invalid_reply = csp_dbg_inval_reply;
 	counters->last_error = csp_dbg_errno;
 	counters->last_can_error = csp_dbg_can_errno;
+	return 0;
 }
 
 void kfsw_csp_clear_counters(void)
