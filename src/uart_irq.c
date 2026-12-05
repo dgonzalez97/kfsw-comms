@@ -1,5 +1,6 @@
 #include <errno.h>
 #include <zephyr/drivers/uart.h>
+#include <kfsw/platform/time.h>
 #include <csp/csp.h>
 #include <csp/csp_crc32.h>
 #include <csp/csp_id.h>
@@ -31,7 +32,8 @@ static void tx_expired(struct k_timer *timer)
 	bool service_tx = false;
 
 	if (transport->count > 0U) {
-		int64_t remaining = transport->frames[transport->head].deadline - k_uptime_get();
+		int64_t remaining = transport->frames[transport->head].deadline -
+				    (int64_t)kfsw_time_monotonic_ms();
 
 		if (remaining <= 0) {
 			/* Zephyr has no portable interrupt-UART abort or FIFO purge. */
@@ -89,7 +91,7 @@ static void transmit_irq(struct kfsw_uart_irq *transport)
 
 	if (transport->count == 0U || transport->faulted) {
 		uart_irq_tx_disable(transport->device);
-	} else if (k_uptime_get() >= frame->deadline) {
+	} else if ((int64_t)kfsw_time_monotonic_ms() >= frame->deadline) {
 		fail_tx(transport, -ETIMEDOUT);
 	} else if (transport->offset < frame->length) {
 		int ready = uart_irq_tx_ready(transport->device);
@@ -120,7 +122,7 @@ static void transmit_irq(struct kfsw_uart_irq *transport)
 				uart_irq_tx_disable(transport->device);
 			} else {
 				int64_t remaining = transport->frames[transport->head].deadline -
-						    k_uptime_get();
+						    (int64_t)kfsw_time_monotonic_ms();
 
 				if (remaining <= 0) {
 					fail_tx(transport, -ETIMEDOUT);
@@ -234,8 +236,8 @@ int kfsw_uart_irq_send(csp_iface_t *iface, uint16_t via, csp_packet_t *packet, i
 				size_t tail = (transport->head + transport->count) %
 					      ARRAY_SIZE(transport->frames);
 
-				transport->staging.deadline =
-					k_uptime_get() + CONFIG_KFSW_CSP_UART_TX_DEADLINE_MS;
+				transport->staging.deadline = (int64_t)kfsw_time_monotonic_ms() +
+							      CONFIG_KFSW_CSP_UART_TX_DEADLINE_MS;
 				transport->frames[tail] = transport->staging;
 				if (transport->count++ == 0U) {
 					start_tx = true;
