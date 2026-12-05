@@ -42,6 +42,10 @@
 #include "uart_internal.h"
 #endif
 
+#if CONFIG_KFSW_CSP_ZMQ
+int kfsw_zmq_open(void);
+#endif
+
 /* libcsp does not mask addresses; out of range they corrupt the header. */
 BUILD_ASSERT(CONFIG_KFSW_CSP_ADDRESS < KFSW_CSP_BROADCAST_ADDRESS,
 	     "the local CSP address must be below the broadcast address");
@@ -361,6 +365,13 @@ int kfsw_csp_init(void)
 	result = kfsw_can_open();
 	if (result != 0) {
 		return CSP_ERR_DRIVER;
+	}
+#endif
+
+#if CONFIG_KFSW_CSP_ZMQ
+	result = kfsw_zmq_open();
+	if (result != CSP_ERR_NONE) {
+		return result;
 	}
 #endif
 

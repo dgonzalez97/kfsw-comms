@@ -28,6 +28,11 @@ if(CONFIG_KFSW_CSP)
         list(APPEND kfsw_comms_sources src/can.c)
     endif()
 
+    if(CONFIG_KFSW_CSP_ZMQ)
+        include(${CMAKE_CURRENT_LIST_DIR}/zmq.cmake)
+        list(APPEND kfsw_comms_sources src/zmq.c)
+    endif()
+
     # The shared key is read here and compiled in. It never enters the tree,
     # and a build that asks for authentication without a key fails rather than
     # quietly producing an image that signs with zeroes.
@@ -55,6 +60,10 @@ if(CONFIG_KFSW_CSP)
     endif()
 
     add_library(kfsw_comms STATIC ${kfsw_comms_sources})
+
+    if(CONFIG_KFSW_CSP_ZMQ)
+        target_include_directories(kfsw_comms PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/zmq/include")
+    endif()
 
     target_include_directories(kfsw_comms
         PUBLIC
