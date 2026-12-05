@@ -129,7 +129,7 @@ the loaded table doesn't match the checked one the table is cleared.
 
 Routes can't be changed while the router runs. The application can replace
 the compiled table with `kfsw_csp_route_table_apply()` after initialization and
-before the router starts; K-FSW uses this for the stored `route_table`
+before the router starts; K-FSW uses this for the stored `csp_route_table`
 parameter, which takes effect at the next boot. `kfsw_csp_route_table_check()`
 checks a table without loading it, and `kfsw_csp_visit_routes()` lists the
 routes.
