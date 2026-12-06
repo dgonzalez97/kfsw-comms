@@ -8,7 +8,7 @@ if(CONFIG_KFSW_CSP)
     )
 
     if(CONFIG_KFSW_CSP_KISS_UART)
-        list(APPEND kfsw_comms_sources src/uart.c)
+        list(APPEND kfsw_comms_sources src/uart.c src/uart_link.c)
     endif()
 
     if(CONFIG_KFSW_CSP_UART_IRQ_TRANSPORT)

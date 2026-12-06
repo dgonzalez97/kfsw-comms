@@ -39,6 +39,15 @@ struct kfsw_uart_irq {
 	atomic_t rx_irq_max_us;
 	atomic_t rx_irq_over_budget;
 	atomic_t last_error;
+	/** Latest non-zero uart_err_check result for the link-test discriminator. */
+	atomic_t link_hw;
+	/** Points at the UART context transmitter owner. NULL keeps the pre-test path. */
+	atomic_t *tx_owner;
+	/** Services a link-test transmission. Returns true when that owner consumed the IRQ. */
+	bool (*link_tx_isr)(void *user);
+	void *link_user;
+	/** Replaces csp_kiss_rx when set. hw_error is negative when the driver has no error API. */
+	void (*on_rx)(void *user, const uint8_t *data, size_t length, int hw_error);
 };
 
 int kfsw_uart_irq_open(struct kfsw_uart_irq *transport, const struct device *device,

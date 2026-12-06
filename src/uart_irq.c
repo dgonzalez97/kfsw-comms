@@ -6,6 +6,7 @@
 #include <csp/csp_id.h>
 
 #include "uart_irq.h"
+#include "uart_link.h"
 
 /* PROVISIONAL: bound PL011 software callbacks to one FIFO service per callback. */
 #define TX_RETRY_MS 1
@@ -66,7 +67,13 @@ static void receive_work(struct k_work *work)
 	}
 	atomic_inc(&transport->rx_batches);
 	if (length > 0U) {
-		csp_kiss_rx(transport->iface, transport->rx_data, length, NULL);
+		int hw = (int)atomic_clear(&transport->link_hw);
+
+		if (transport->on_rx != NULL) {
+			transport->on_rx(transport->link_user, transport->rx_data, length, hw);
+		} else {
+			csp_kiss_rx(transport->iface, transport->rx_data, length, NULL);
+		}
 	}
 	if (length == sizeof(transport->rx_data)) {
 		k_work_submit(work);
@@ -81,6 +88,21 @@ static void receive_work(struct k_work *work)
 
 static void transmit_irq(struct kfsw_uart_irq *transport)
 {
+	if (transport->tx_owner != NULL) {
+		atomic_val_t owner = atomic_get(transport->tx_owner);
+
+		if (owner == KFSW_UART_TX_LINK) {
+			if (transport->link_tx_isr != NULL) {
+				transport->link_tx_isr(transport->link_user);
+			}
+			return;
+		}
+		if (owner == KFSW_UART_TX_QUARANTINE) {
+			uart_irq_tx_disable(transport->device);
+			return;
+		}
+	}
+
 	k_spinlock_key_t key = k_spin_lock(&transport->lock);
 	struct kfsw_uart_frame *frame = &transport->frames[transport->head];
 
@@ -118,6 +140,10 @@ static void transmit_irq(struct kfsw_uart_irq *transport)
 			transport->count--;
 			transport->offset = 0U;
 			if (transport->count == 0U) {
+				if (transport->tx_owner != NULL) {
+					(void)atomic_cas(transport->tx_owner, KFSW_UART_TX_CSP,
+							 KFSW_UART_TX_FREE);
+				}
 				k_timer_stop(&transport->deadline_timer);
 				uart_irq_tx_disable(transport->device);
 			} else {
@@ -161,7 +187,12 @@ static void uart_interrupt(const struct device *device, void *user_data)
 	if (uart_irq_update(device) <= 0) {
 		return;
 	}
-	if (uart_err_check(device) > 0) {
+	int hw = uart_err_check(device);
+
+	if (hw != 0) {
+		atomic_set(&transport->link_hw, hw);
+	}
+	if (hw > 0) {
 		atomic_inc(&transport->rx_errors);
 	}
 	/* Do not sample rx_ready: it requires an uncapped ISR FIFO drain in Zephyr.
@@ -223,6 +254,11 @@ int kfsw_uart_irq_send(csp_iface_t *iface, uint16_t via, csp_packet_t *packet, i
 		atomic_inc(&transport->rejected);
 		return CSP_ERR_TX;
 	}
+	if (transport->tx_owner != NULL &&
+	    atomic_get(transport->tx_owner) == KFSW_UART_TX_QUARANTINE &&
+	    uart_irq_tx_complete(transport->device) == 1) {
+		(void)atomic_cas(transport->tx_owner, KFSW_UART_TX_QUARANTINE, KFSW_UART_TX_FREE);
+	}
 	key = k_spin_lock(&transport->lock);
 	bool available = !transport->faulted && transport->count < ARRAY_SIZE(transport->frames);
 	k_spin_unlock(&transport->lock, key);
@@ -230,7 +266,23 @@ int kfsw_uart_irq_send(csp_iface_t *iface, uint16_t via, csp_packet_t *packet, i
 		result = encode_frame(&transport->staging, packet);
 		if (result == CSP_ERR_NONE) {
 			key = k_spin_lock(&transport->lock);
-			if (transport->faulted) {
+			bool took_owner = false;
+			bool owner_ok = true;
+
+			if (transport->tx_owner != NULL && transport->count == 0U) {
+				took_owner = atomic_cas(transport->tx_owner, KFSW_UART_TX_FREE,
+							KFSW_UART_TX_CSP);
+				owner_ok = took_owner;
+			} else if (transport->tx_owner != NULL &&
+				   atomic_get(transport->tx_owner) != KFSW_UART_TX_CSP) {
+				owner_ok = false;
+			}
+			if (transport->faulted || !owner_ok ||
+			    transport->count >= ARRAY_SIZE(transport->frames)) {
+				if (took_owner) {
+					(void)atomic_cas(transport->tx_owner, KFSW_UART_TX_CSP,
+							 KFSW_UART_TX_FREE);
+				}
 				result = CSP_ERR_TX;
 			} else {
 				size_t tail = (transport->head + transport->count) %

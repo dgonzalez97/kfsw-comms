@@ -163,6 +163,19 @@ config KFSW_CSP_KISS_UART
 	  of a kfsw,csp-kiss-uarts devicetree node; each child supplies a UART,
 	  unique interface name, and optional interface address/prefix length.
 
+config KFSW_CSP_UART_LINK_TEST
+	bool "Private KISS UART link test"
+	depends on KFSW_CSP_KISS_UART
+	select UART_INTERRUPT_DRIVEN
+	default y
+	help
+	  Intercept KISS command 0x0E before libcsp and answer a bounded
+	  request/response on that UART. The command is a K-FSW extension for
+	  updated endpoints, not a general KISS command. A test reserves the
+	  UART transmitter for at most 1000 ms. Ordinary packets are rejected
+	  for that interval and are not queued. Disable it on a link whose far
+	  end still feeds every KISS command into libcsp.
+
 config KFSW_CSP_UART_INTERRUPT_DRIVEN
 	bool "Use interrupt-driven CSP UART receive"
 	depends on KFSW_CSP_KISS_UART && UART_INTERRUPT_DRIVEN
