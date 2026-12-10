@@ -39,8 +39,9 @@ struct kfsw_uart_irq {
 	atomic_t rx_irq_max_us;
 	atomic_t rx_irq_over_budget;
 	atomic_t last_error;
-	/** Latest non-zero uart_err_check result for the link-test discriminator. */
+	/** Accumulated positive uart_err_check flags for the next RX batch. */
 	atomic_t link_hw;
+	atomic_t hw_unavailable;
 	/** Points at the UART context transmitter owner. NULL keeps the pre-test path. */
 	atomic_t *tx_owner;
 	/** Services a link-test transmission. Returns true when that owner consumed the IRQ. */

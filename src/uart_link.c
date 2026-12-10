@@ -9,10 +9,8 @@
 
 static const uint8_t pattern_atom[8] = {0x00U, 0xFFU, 0x55U, 0xAAU, 0xC0U, 0xDBU, 0x33U, 0xCCU};
 
-uint32_t kfsw_uart_link_crc32c(const uint8_t *data, size_t length)
+static uint32_t crc_update(uint32_t crc, const uint8_t *data, size_t length)
 {
-	uint32_t crc = 0xFFFFFFFFU;
-
 	for (size_t i = 0U; i < length; i++) {
 		crc ^= data[i];
 		for (int bit = 0; bit < 8; bit++) {
@@ -21,31 +19,15 @@ uint32_t kfsw_uart_link_crc32c(const uint8_t *data, size_t length)
 			crc = (crc >> 1) ^ (0x82F63B78U & mask);
 		}
 	}
-
-	return crc ^ 0xFFFFFFFFU;
+	return crc;
 }
 
 static uint32_t frame_crc(const uint8_t body[KFSW_UART_LINK_BODY_SIZE])
 {
-	uint8_t command = KFSW_UART_LINK_CMD;
-	uint32_t crc = 0xFFFFFFFFU;
+	const uint8_t command = KFSW_UART_LINK_CMD;
+	uint32_t crc = crc_update(0xFFFFFFFFU, &command, 1U);
 
-	crc ^= command;
-	for (int bit = 0; bit < 8; bit++) {
-		uint32_t mask = -(crc & 1U);
-
-		crc = (crc >> 1) ^ (0x82F63B78U & mask);
-	}
-	for (size_t i = 0U; i < 56U; i++) {
-		crc ^= body[i];
-		for (int bit = 0; bit < 8; bit++) {
-			uint32_t mask = -(crc & 1U);
-
-			crc = (crc >> 1) ^ (0x82F63B78U & mask);
-		}
-	}
-
-	return crc ^ 0xFFFFFFFFU;
+	return crc_update(crc, body, 56U) ^ 0xFFFFFFFFU;
 }
 
 void kfsw_uart_link_pattern(uint8_t pattern[32], bool complement)
@@ -277,7 +259,6 @@ static void capture(struct kfsw_uart_link_engine *engine)
 	result->remote_baud = engine->remote_baud;
 	result->tx_bytes = engine->tx_sent;
 	result->rx_bytes = engine->raw_rx - engine->base_raw;
-	result->delta_raw_rx = result->rx_bytes;
 	result->delta_malformed = engine->malformed - engine->base_malformed;
 	result->delta_drops = engine->drops - engine->base_drops;
 	result->hw_errors_available = engine->hw_errors_available;
@@ -325,7 +306,7 @@ static void fail_now(struct kfsw_uart_link_engine *engine, int error, const char
 	engine->tx_kick = false;
 }
 
-static void note_hw(struct kfsw_uart_link_engine *engine, int hw_error)
+void kfsw_uart_link_note_hw(struct kfsw_uart_link_engine *engine, int hw_error)
 {
 	if (hw_error < 0) {
 		if (!engine->hw_known) {
@@ -495,10 +476,6 @@ int kfsw_uart_link_engine_begin(struct kfsw_uart_link_engine *engine, int64_t no
 	struct kfsw_uart_link_fields fields = {0};
 	uint8_t body[KFSW_UART_LINK_BODY_SIZE];
 
-	if (engine->phase == KFSW_UART_LINK_PHASE_DONE) {
-		engine->phase = KFSW_UART_LINK_PHASE_IDLE;
-		engine->finished = false;
-	}
 	if (!engine->enabled) {
 		fail_now(engine, -ENOTSUP, "link test disabled");
 		return -ENOTSUP;
@@ -554,43 +531,6 @@ int kfsw_uart_link_engine_begin(struct kfsw_uart_link_engine *engine, int64_t no
 	return 0;
 }
 
-struct rx_message_context {
-	struct kfsw_uart_link_engine *engine;
-	int64_t now_ms;
-};
-
-static void on_body(const uint8_t *body, void *user)
-{
-	struct rx_message_context *context = user;
-	struct kfsw_uart_link_message message;
-
-	kfsw_uart_link_decode(body, context->engine->local_baud, context->engine->local_flags,
-			      &message);
-	kfsw_uart_link_engine_message(context->engine, &message, context->now_ms);
-}
-
-size_t kfsw_uart_link_engine_rx(struct kfsw_uart_link_engine *engine, const uint8_t *data,
-				size_t length, int64_t now_ms, int hw_error, uint8_t *csp,
-				size_t csp_capacity)
-{
-	size_t csp_length = 0U;
-	struct rx_message_context context = {engine, now_ms};
-
-	engine->raw_rx += (uint32_t)length;
-	note_hw(engine, hw_error);
-	kfsw_uart_kiss_feed(&engine->parser, data, length, csp, csp_capacity, &csp_length, on_body,
-			    &context);
-	if (engine->parser.malformed > 0U) {
-		engine->saw_malformed = true;
-	}
-	engine->malformed += engine->parser.malformed;
-	engine->parser.malformed = 0U;
-	engine->drops += engine->parser.dropped;
-	engine->saw_drop |= engine->parser.dropped > 0U;
-	engine->parser.dropped = 0U;
-	return csp_length;
-}
-
 void kfsw_uart_link_engine_tx_committed(struct kfsw_uart_link_engine *engine, int64_t now_ms)
 {
 	if (engine->phase != KFSW_UART_LINK_PHASE_RESP_ARM) {
@@ -600,17 +540,6 @@ void kfsw_uart_link_engine_tx_committed(struct kfsw_uart_link_engine *engine, in
 	engine->reserved = true;
 	engine->tx_kick = false;
 	ARG_UNUSED(now_ms);
-}
-
-void kfsw_uart_link_engine_tx_aborted(struct kfsw_uart_link_engine *engine)
-{
-	if (engine->phase != KFSW_UART_LINK_PHASE_RESP_ARM) {
-		return;
-	}
-	engine->phase = KFSW_UART_LINK_PHASE_IDLE;
-	engine->tx_kick = false;
-	engine->tx_len = 0U;
-	engine->drops++;
 }
 
 void kfsw_uart_link_engine_tx_progress(struct kfsw_uart_link_engine *engine, size_t accepted,

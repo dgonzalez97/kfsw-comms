@@ -30,11 +30,14 @@
 
 #if CONFIG_KFSW_CSP_UART_IRQ_TRANSPORT
 #define KFSW_UART_FORWARD_MAX (2U * CONFIG_KFSW_CSP_UART_RX_BATCH_SIZE)
-#elif CONFIG_KFSW_CSP_UART_INTERRUPT_DRIVEN
-#define KFSW_UART_FORWARD_MAX (2U * KFSW_UART_IRQ_RX_CHUNK_SIZE)
 #else
 #define KFSW_UART_FORWARD_MAX (2U * CONFIG_CSP_UART_RX_BUFFER_LENGTH)
 #endif
+
+/* The legacy interrupt RX path feeds libcsp directly and skips the link discriminator. */
+#define KFSW_UART_DISCRIMINATOR                                                                    \
+	(!IS_ENABLED(CONFIG_KFSW_CSP_UART_INTERRUPT_DRIVEN) ||                                     \
+	 IS_ENABLED(CONFIG_KFSW_CSP_UART_IRQ_TRANSPORT))
 
 struct kfsw_uart_config {
 	const struct device *device;
@@ -56,8 +59,10 @@ struct kfsw_uart_context {
 	struct k_sem link_done;
 	struct k_timer link_retry;
 	struct k_work_delayable link_work;
+#if KFSW_UART_DISCRIMINATOR
 	struct kfsw_uart_kiss_parser rx_parser;
 	uint8_t forward[KFSW_UART_FORWARD_MAX];
+#endif
 	struct kfsw_uart_link_engine engine;
 	uint8_t wire[KFSW_UART_LINK_WIRE_MAX];
 	size_t wire_len;
@@ -65,6 +70,7 @@ struct kfsw_uart_context {
 	int64_t wire_deadline_ms;
 	bool wire_active;
 	bool timer_live;
+	bool software_tx_callback;
 	uint32_t base_tx;
 	uint32_t base_rx;
 	uint32_t base_tx_errors;
@@ -149,8 +155,7 @@ static const struct kfsw_uart_config uart_configs[] = {
 
 #if !CONFIG_KFSW_CSP_UART_INTERRUPT_DRIVEN
 BUILD_ASSERT(CONFIG_CSP_UART_RX_THREAD_NUM >= ARRAY_SIZE(uart_configs),
-	     "CONFIG_CSP_UART_RX_THREAD_NUM must cover every polling KISS/UART "
-	     "interface");
+	     "CONFIG_CSP_UART_RX_THREAD_NUM must cover every polling KISS/UART interface");
 #endif
 
 static struct kfsw_uart_context uart_contexts[ARRAY_SIZE(uart_configs)];
@@ -218,26 +223,31 @@ static int configure_device(const struct kfsw_uart_config *config)
 	return CSP_ERR_NONE;
 }
 
+#if KFSW_UART_DISCRIMINATOR
 static void kfsw_uart_ingest(struct kfsw_uart_context *context, const uint8_t *data, size_t length,
 			     int hw_error, int *task_woken);
+#endif
+#if CONFIG_KFSW_CSP_UART_LINK_TEST
 static bool kfsw_uart_link_service(void *user);
+#endif
 #if CONFIG_KFSW_CSP_UART_IRQ_TRANSPORT
 static void kfsw_uart_irq_rx(void *user, const uint8_t *data, size_t length, int hw_error);
 #endif
-#if !CONFIG_KFSW_CSP_UART_IRQ_TRANSPORT
+#if !CONFIG_KFSW_CSP_UART_INTERRUPT_DRIVEN
 static int owned_kiss_tx(csp_iface_t *iface, uint16_t via, csp_packet_t *packet, int from_me);
 #endif
 static void kfsw_uart_link_prepare(struct kfsw_uart_context *context);
 #if !CONFIG_KFSW_CSP_UART_INTERRUPT_DRIVEN
 static int polling_byte_tx(void *driver_data, const uint8_t *data, size_t data_length);
 static void polling_rx(void *user_data, uint8_t *buf, size_t len, void *pxTaskWoken);
+#if CONFIG_KFSW_CSP_UART_LINK_TEST
 static void polling_uart_irq(const struct device *dev, void *user_data);
+#endif
 #endif
 
 #if CONFIG_KFSW_CSP_UART_INTERRUPT_DRIVEN
 #if !CONFIG_KFSW_CSP_UART_IRQ_TRANSPORT
-/* Before B042: polled TX in the caller, RX fed to the KISS decoder in the ISR.
- */
+/* Before B042: polled TX in the caller, RX fed to the KISS decoder in the ISR. */
 static int interrupt_tx(void *driver_data, const uint8_t *data, size_t data_length)
 {
 	struct kfsw_uart_context *context = driver_data;
@@ -260,29 +270,21 @@ static void interrupt_rx(const struct device *device, void *user_data)
 		return;
 	}
 
-	if (IS_ENABLED(CONFIG_KFSW_CSP_UART_LINK_TEST)) {
-		atomic_val_t owner = atomic_get(&context->tx_owner);
-
-		if (owner == KFSW_UART_TX_LINK) {
-			kfsw_uart_link_service(context);
-		} else if (owner == KFSW_UART_TX_QUARANTINE) {
-			uart_irq_tx_disable(device);
-		}
-	}
-
-	int hw = uart_err_check(device);
-
-	if (hw > 0) {
+	if (uart_err_check(device) > 0) {
 		context->interrupt_interface.rx_error++;
 	}
+
 	if (!uart_irq_rx_ready(device)) {
 		return;
 	}
 
-	received = uart_fifo_read(device, data, sizeof(data));
-	if (received > 0) {
-		kfsw_uart_ingest(context, data, (size_t)received, hw, &task_woken);
-	}
+	do {
+		received = uart_fifo_read(device, data, sizeof(data));
+		if (received > 0) {
+			csp_kiss_rx(&context->interrupt_interface, data, (size_t)received,
+				    &task_woken);
+		}
+	} while (received > 0);
 }
 #endif
 
@@ -305,7 +307,9 @@ static int open_interrupt(struct kfsw_uart_context *context)
 	csp_iflist_add(&context->interrupt_interface);
 	context->interface = &context->interrupt_interface;
 	context->transport.tx_owner = &context->tx_owner;
+#if CONFIG_KFSW_CSP_UART_LINK_TEST
 	context->transport.link_tx_isr = kfsw_uart_link_service;
+#endif
 	context->transport.link_user = context;
 	context->transport.on_rx = kfsw_uart_irq_rx;
 #else
@@ -321,7 +325,6 @@ static int open_interrupt(struct kfsw_uart_context *context)
 	if (result != CSP_ERR_NONE) {
 		return result;
 	}
-	context->interrupt_interface.nexthop = owned_kiss_tx;
 #endif
 	context->interface = &context->interrupt_interface;
 	uart_irq_err_enable(context->config->device);
@@ -627,6 +630,7 @@ static void arm_link_tx(struct kfsw_uart_context *context)
 	}
 }
 
+#if CONFIG_KFSW_CSP_UART_LINK_TEST
 static bool kfsw_uart_link_service(void *user)
 {
 	struct kfsw_uart_context *context = user;
@@ -644,6 +648,7 @@ static bool kfsw_uart_link_service(void *user)
 	}
 	key = k_spin_lock(&context->link_lock);
 	now = (int64_t)kfsw_time_monotonic_ms();
+	context->software_tx_callback |= !k_is_in_isr();
 	was_finished = context->engine.finished;
 	if (!context->wire_active) {
 		k_spin_unlock(&context->link_lock, key);
@@ -693,11 +698,11 @@ static bool kfsw_uart_link_service(void *user)
 			error = done;
 			context->wire_active = false;
 			uart_irq_tx_disable(device);
-		} else if (!k_is_in_isr()) {
+		} else if (context->software_tx_callback) {
 			uart_irq_tx_disable(device);
 			retry = true;
 		}
-	} else if (context->wire_active && !k_is_in_isr()) {
+	} else if (context->wire_active && context->software_tx_callback) {
 		uart_irq_tx_disable(device);
 		retry = true;
 	}
@@ -781,6 +786,8 @@ static void link_respond(struct k_work *work)
 	arm_link_tx(context);
 }
 
+#endif
+
 static void kfsw_uart_link_prepare(struct kfsw_uart_context *context)
 {
 	uint8_t flags = IS_ENABLED(CONFIG_ARCH_POSIX) ? KFSW_UART_LINK_FLAG_SOFTWARE : 0U;
@@ -789,8 +796,9 @@ static void kfsw_uart_link_prepare(struct kfsw_uart_context *context)
 	kfsw_uart_link_engine_init(&context->engine, context->config->serial.baudrate, flags,
 				   IS_ENABLED(CONFIG_KFSW_CSP_UART_LINK_TEST),
 				   settings_supported(&context->config->serial));
-	(void)kfsw_uart_link_engine_rx(&context->engine, NULL, 0U, 0,
-				       uart_err_check(context->config->device), NULL, 0U);
+	if (KFSW_UART_DISCRIMINATOR) {
+		kfsw_uart_link_note_hw(&context->engine, uart_err_check(context->config->device));
+	}
 #if IS_ENABLED(CONFIG_KFSW_CSP_UART_LINK_TEST)
 	k_sem_init(&context->link_done, 0, 1);
 	k_timer_init(&context->link_retry, link_retry, NULL);
@@ -798,6 +806,7 @@ static void kfsw_uart_link_prepare(struct kfsw_uart_context *context)
 #endif
 }
 
+#if KFSW_UART_DISCRIMINATOR
 /* Caller holds link_lock; parser storage belongs exclusively to RX. */
 static void receive_counters(struct kfsw_uart_context *context)
 {
@@ -843,8 +852,7 @@ static void kfsw_uart_ingest(struct kfsw_uart_context *context, const uint8_t *d
 	bool kick;
 	k_spinlock_key_t key = k_spin_lock(&context->link_lock);
 
-	(void)kfsw_uart_link_engine_rx(&context->engine, NULL, 0U,
-				       (int64_t)kfsw_time_monotonic_ms(), hw_error, NULL, 0U);
+	kfsw_uart_link_note_hw(&context->engine, hw_error);
 	context->engine.raw_rx += length;
 	k_spin_unlock(&context->link_lock, key);
 	kfsw_uart_kiss_feed(&context->rx_parser, data, length, context->forward,
@@ -860,6 +868,7 @@ static void kfsw_uart_ingest(struct kfsw_uart_context *context, const uint8_t *d
 		k_work_reschedule(&context->link_work, K_NO_WAIT);
 	}
 }
+#endif
 
 #if CONFIG_KFSW_CSP_UART_IRQ_TRANSPORT
 static void kfsw_uart_irq_rx(void *user, const uint8_t *data, size_t length, int hw_error)
@@ -868,7 +877,7 @@ static void kfsw_uart_irq_rx(void *user, const uint8_t *data, size_t length, int
 }
 #endif
 
-#if !CONFIG_KFSW_CSP_UART_IRQ_TRANSPORT
+#if !CONFIG_KFSW_CSP_UART_INTERRUPT_DRIVEN
 static int owned_kiss_tx(csp_iface_t *iface, uint16_t via, csp_packet_t *packet, int from_me)
 {
 	struct kfsw_uart_context *context = iface->driver_data;
@@ -889,7 +898,6 @@ static int owned_kiss_tx(csp_iface_t *iface, uint16_t via, csp_packet_t *packet,
 	return result;
 }
 
-#if !CONFIG_KFSW_CSP_UART_INTERRUPT_DRIVEN
 static int polling_byte_tx(void *driver_data, const uint8_t *data, size_t data_length)
 {
 	struct kfsw_uart_context *context = driver_data;
@@ -906,6 +914,7 @@ static void polling_rx(void *user_data, uint8_t *buf, size_t len, void *pxTaskWo
 	kfsw_uart_ingest(context, buf, len, uart_err_check(context->config->device), NULL);
 }
 
+#if CONFIG_KFSW_CSP_UART_LINK_TEST
 static void polling_uart_irq(const struct device *dev, void *user_data)
 {
 	struct kfsw_uart_context *context = user_data;
@@ -986,22 +995,24 @@ int kfsw_uart_test_link(const char *interface_name, struct kfsw_uart_test_result
 		return -EINVAL;
 	}
 	memset(test_result, 0, sizeof(*test_result));
-	if (!opened) {
-		refuse_result(test_result, -ENODEV, "UART unavailable");
-		return -ENODEV;
-	}
 	context = select_uart(interface_name, &ambiguous);
 	if (ambiguous) {
 		refuse_result(test_result, -EINVAL, "interface name required");
 		return -EINVAL;
 	}
-	if (context == NULL || context->config == NULL) {
-		refuse_result(test_result, -ENODEV, "UART unavailable");
+	if (context == NULL) {
+		refuse_result(test_result, -ENODEV, "unknown interface");
 		return -ENODEV;
 	}
-	test_result->interface_name = context->config->interface_name;
-	test_result->device_name = context->config->device->name;
-	test_result->local_baud = context->config->serial.baudrate;
+	const struct kfsw_uart_config *config = &uart_configs[context - uart_contexts];
+
+	if (!opened || !context->receiver_opened || context->config == NULL) {
+		refuse_result(test_result, -ENODEV, "UART unavailable");
+		test_result->interface_name = config->interface_name;
+		test_result->device_name = config->device->name;
+		test_result->local_baud = config->serial.baudrate;
+		return -ENODEV;
+	}
 	if (!IS_ENABLED(CONFIG_KFSW_CSP_UART_LINK_TEST)) {
 		refuse_result(test_result, -ENOTSUP, "link test disabled");
 		test_result->interface_name = context->config->interface_name;
@@ -1049,6 +1060,9 @@ int kfsw_uart_test_link(const char *interface_name, struct kfsw_uart_test_result
 		k_spin_unlock(&context->link_lock, key);
 		return result;
 	}
+#if CONFIG_KFSW_CSP_UART_IRQ_TRANSPORT
+	atomic_clear(&context->transport.link_hw);
+#endif
 	context->caller_active = true;
 	load_wire(context);
 	k_spin_unlock(&context->link_lock, key);

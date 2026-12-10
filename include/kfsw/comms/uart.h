@@ -68,7 +68,9 @@ struct kfsw_uart_info {
 	uint32_t rx_irq_max_us;
 	/** RX notifications exceeding the configured provisional ISR budget. */
 	uint32_t rx_irq_over_budget;
-	/** Bytes observed by the UART discriminator, including non-test traffic. */
+	/** Bytes observed by the UART discriminator, including non-test traffic.
+	 * Unavailable on the legacy interrupt RX transport.
+	 */
 	uint32_t raw_rx_bytes;
 	/** Hardware framing or break events. Meaningful when hw_errors_available is set. */
 	uint32_t hw_framing;
@@ -76,7 +78,7 @@ struct kfsw_uart_info {
 	uint32_t hw_parity;
 	/** Hardware overrun events. Meaningful when hw_errors_available is set. */
 	uint32_t hw_overrun;
-	/** The UART driver reports framing, parity and overrun. */
+	/** The UART driver reports framing, parity and overrun. False on legacy RX. */
 	bool hw_errors_available;
 	/** Local link-test attempts. */
 	uint32_t link_attempts;
@@ -154,8 +156,6 @@ struct kfsw_uart_test_result {
 	uint32_t tx_bytes;
 	/** Raw bytes observed during the attempt. */
 	uint32_t rx_bytes;
-	/** Same span as rx_bytes, kept for callers that record the raw counter. */
-	uint32_t delta_raw_rx;
 	/** Malformed control frames during the attempt. */
 	uint32_t delta_malformed;
 	/** Control frames dropped during the attempt. */
@@ -206,13 +206,16 @@ void kfsw_uart_visit(kfsw_uart_visitor_t visitor, void *context);
  *
  * @param interface_name CSP interface name, or NULL for the sole UART.
  * @param[out] test_result Receives the verdict. Initialized on every return.
+ *                        On -ENODEV, interface_name is NULL for an unknown
+ *                        interface and set for a configured, unavailable UART.
  *
  * @retval 0 The exchange passed.
  * @retval -EINVAL @p test_result is NULL, or more than one UART is configured
  *                 and @p interface_name was omitted.
  * @retval -ENODEV The named UART is not a managed interface, or none is open.
- * @retval -ENOTSUP The extension is disabled or the UART settings are outside
- *                  the supported test range.
+ * @retval -ENOTSUP The extension is disabled, the legacy interrupt RX transport
+ *                  is selected, or the UART settings are outside the supported
+ *                  test range.
  * @retval -EBUSY Another transmitter already owns the UART.
  * @retval -ETIMEDOUT No valid response arrived.
  * @retval -EBADMSG The response was corrupt or a self-echo.

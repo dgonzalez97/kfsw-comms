@@ -66,12 +66,16 @@ static void receive_work(struct k_work *work)
 		length++;
 	}
 	atomic_inc(&transport->rx_batches);
-	if (length > 0U) {
+	{
 		int hw = (int)atomic_clear(&transport->link_hw);
+
+		if (hw == 0 && atomic_get(&transport->hw_unavailable)) {
+			hw = -ENOSYS;
+		}
 
 		if (transport->on_rx != NULL) {
 			transport->on_rx(transport->link_user, transport->rx_data, length, hw);
-		} else {
+		} else if (length > 0U) {
 			csp_kiss_rx(transport->iface, transport->rx_data, length, NULL);
 		}
 	}
@@ -189,8 +193,9 @@ static void uart_interrupt(const struct device *device, void *user_data)
 	}
 	int hw = uart_err_check(device);
 
-	if (hw != 0) {
-		atomic_set(&transport->link_hw, hw);
+	atomic_set(&transport->hw_unavailable, hw < 0);
+	if (hw > 0) {
+		atomic_or(&transport->link_hw, hw);
 	}
 	if (hw > 0) {
 		atomic_inc(&transport->rx_errors);

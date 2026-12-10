@@ -165,10 +165,12 @@ config KFSW_CSP_KISS_UART
 
 config KFSW_CSP_UART_LINK_TEST
 	bool "Private KISS UART link test"
-	depends on KFSW_CSP_KISS_UART
-	select UART_INTERRUPT_DRIVEN
-	default y
+	depends on KFSW_CSP_KISS_UART && UART_INTERRUPT_DRIVEN
+	depends on !KFSW_CSP_UART_INTERRUPT_DRIVEN || KFSW_CSP_UART_IRQ_TRANSPORT
+	default n
 	help
+	  Enable explicitly on both test endpoints. Supported with polling RX or
+	  the whole-frame IRQ transport, not the legacy interrupt RX path.
 	  Intercept KISS command 0x0E before libcsp and answer a bounded
 	  request/response on that UART. The command is a K-FSW extension for
 	  updated endpoints, not a general KISS command. A test reserves the
@@ -202,7 +204,8 @@ config KFSW_CSP_UART_IRQ_TRANSPORT
 
 	  Off: interrupt RX feeds libcsp's KISS decoder directly and TX polls
 	  the transmitter in the caller (the transport before B042), with no
-	  per-link frame queue. The Pico W uses that, for RAM.
+	  per-link frame queue. The Pico W uses that, for RAM. The UART link
+	  test is unavailable on this transport.
 
 if KFSW_CSP_UART_IRQ_TRANSPORT
 

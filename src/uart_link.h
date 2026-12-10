@@ -72,12 +72,10 @@ enum kfsw_uart_link_phase {
 	KFSW_UART_LINK_PHASE_INIT_WAIT,
 	KFSW_UART_LINK_PHASE_RESP_ARM,
 	KFSW_UART_LINK_PHASE_RESP_TX,
-	KFSW_UART_LINK_PHASE_DONE,
 };
 
 /** Caller serializes every call for one engine. */
 struct kfsw_uart_link_engine {
-	struct kfsw_uart_kiss_parser parser;
 	enum kfsw_uart_link_phase phase;
 	bool enabled;
 	bool settings_ok;
@@ -121,7 +119,7 @@ struct kfsw_uart_link_engine {
 
 typedef void (*kfsw_uart_link_body_fn)(const uint8_t body[KFSW_UART_LINK_BODY_SIZE], void *user);
 
-uint32_t kfsw_uart_link_crc32c(const uint8_t *data, size_t length);
+void kfsw_uart_link_note_hw(struct kfsw_uart_link_engine *engine, int hw_error);
 void kfsw_uart_link_pattern(uint8_t pattern[32], bool complement);
 void kfsw_uart_link_seal(uint8_t body[KFSW_UART_LINK_BODY_SIZE]);
 bool kfsw_uart_link_parse(const uint8_t body[KFSW_UART_LINK_BODY_SIZE],
@@ -151,11 +149,7 @@ void kfsw_uart_link_engine_init(struct kfsw_uart_link_engine *engine, uint32_t b
 				bool enabled, bool settings_ok);
 int kfsw_uart_link_engine_begin(struct kfsw_uart_link_engine *engine, int64_t now_ms,
 				uint64_t token);
-size_t kfsw_uart_link_engine_rx(struct kfsw_uart_link_engine *engine, const uint8_t *data,
-				size_t length, int64_t now_ms, int hw_error, uint8_t *csp,
-				size_t csp_capacity);
 void kfsw_uart_link_engine_tx_committed(struct kfsw_uart_link_engine *engine, int64_t now_ms);
-void kfsw_uart_link_engine_tx_aborted(struct kfsw_uart_link_engine *engine);
 void kfsw_uart_link_engine_tx_progress(struct kfsw_uart_link_engine *engine, size_t accepted,
 				       bool complete, int error, int64_t now_ms);
 void kfsw_uart_link_engine_tick(struct kfsw_uart_link_engine *engine, int64_t now_ms);
