@@ -8,7 +8,11 @@ if(CONFIG_KFSW_CSP)
     )
 
     if(CONFIG_KFSW_CSP_KISS_UART)
-        list(APPEND kfsw_comms_sources src/uart.c)
+        list(APPEND kfsw_comms_sources src/uart.c src/uart_link.c)
+    endif()
+
+    if(CONFIG_KFSW_CSP_UART_IRQ_TRANSPORT)
+        list(APPEND kfsw_comms_sources src/uart_irq.c)
     endif()
 
     if(CONFIG_KFSW_CSP_UART_CODEC)
@@ -22,6 +26,11 @@ if(CONFIG_KFSW_CSP)
 
     if(CONFIG_KFSW_CSP_CAN)
         list(APPEND kfsw_comms_sources src/can.c)
+    endif()
+
+    if(CONFIG_KFSW_CSP_ZMQ)
+        include(${CMAKE_CURRENT_LIST_DIR}/zmq.cmake)
+        list(APPEND kfsw_comms_sources src/zmq.c)
     endif()
 
     # The shared key is read here and compiled in. It never enters the tree,
@@ -51,6 +60,10 @@ if(CONFIG_KFSW_CSP)
     endif()
 
     add_library(kfsw_comms STATIC ${kfsw_comms_sources})
+
+    if(CONFIG_KFSW_CSP_ZMQ)
+        target_include_directories(kfsw_comms PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/zmq/include")
+    endif()
 
     target_include_directories(kfsw_comms
         PUBLIC

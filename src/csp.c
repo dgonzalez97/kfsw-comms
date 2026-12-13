@@ -27,6 +27,8 @@
 #include <csp/csp_iflist.h>
 #include <csp/csp_interface.h>
 #include <csp/csp_rtable.h>
+#include <csp/arch/csp_time.h>
+#include <inttypes.h>
 #include <csp/interfaces/csp_if_lo.h>
 
 #include <kfsw/platform/time.h>
@@ -40,9 +42,62 @@
 #include "uart_internal.h"
 #endif
 
+#if CONFIG_KFSW_CSP_ZMQ
+int kfsw_zmq_open(void);
+#endif
+
 /* libcsp does not mask addresses; out of range they corrupt the header. */
 BUILD_ASSERT(CONFIG_KFSW_CSP_ADDRESS < KFSW_CSP_BROADCAST_ADDRESS,
 	     "the local CSP address must be below the broadcast address");
+
+/* libcsp uses a fixed buffer pool. Every routed receive, including LOOP,
+ * replaces that buffer's provenance before delivery. No live entry is evicted.
+ */
+static struct {
+	const csp_packet_t *packet;
+	const char *interface;
+} ingress[CSP_BUFFER_COUNT];
+static struct k_spinlock ingress_lock;
+
+void csp_input_hook(csp_iface_t *iface, csp_packet_t *packet)
+{
+	k_spinlock_key_t key = k_spin_lock(&ingress_lock);
+	size_t free_entry = ARRAY_SIZE(ingress);
+
+	for (size_t i = 0U; i < ARRAY_SIZE(ingress); i++) {
+		if (ingress[i].packet == packet) {
+			free_entry = i;
+			break;
+		}
+		if (ingress[i].packet == NULL && free_entry == ARRAY_SIZE(ingress)) {
+			free_entry = i;
+		}
+	}
+	if (free_entry < ARRAY_SIZE(ingress)) {
+		ingress[free_entry].packet = packet;
+		ingress[free_entry].interface = iface->name;
+	}
+	k_spin_unlock(&ingress_lock, key);
+	csp_print_packet(
+		"INP: S %u, D %u, Dp %u, Sp %u, Pr %u, Fl 0x%02X, Sz %" PRIu16 " VIA: %s, Tms %u\n",
+		packet->id.src, packet->id.dst, packet->id.dport, packet->id.sport, packet->id.pri,
+		packet->id.flags, packet->length, iface->name, csp_get_ms());
+}
+
+const char *kfsw_csp_packet_ingress(const csp_packet_t *packet)
+{
+	const char *interface = NULL;
+	k_spinlock_key_t key = k_spin_lock(&ingress_lock);
+
+	for (size_t i = 0U; packet != NULL && i < ARRAY_SIZE(ingress); i++) {
+		if (ingress[i].packet == packet) {
+			interface = ingress[i].interface;
+			break;
+		}
+	}
+	k_spin_unlock(&ingress_lock, key);
+	return interface;
+}
 
 static bool initialized;
 static bool stack_initialized;
@@ -66,6 +121,102 @@ static void configure_loopback_address(void)
 	csp_if_lo.addr = CONFIG_KFSW_CSP_ADDRESS;
 }
 
+/* Parse an unsigned decimal with no sign and no overflow; advance *cursor. */
+static bool parse_number(const char **cursor, unsigned int limit, unsigned int *value)
+{
+	const char *p = *cursor;
+	unsigned int result = 0U;
+
+	if (*p < '0' || *p > '9') {
+		return false;
+	}
+	while (*p >= '0' && *p <= '9') {
+		/* Widened, so neither the multiplication nor a digit above a small
+		 * limit (CSP 1's 5 host bits) can wrap past the check. */
+		uint64_t next = ((uint64_t)result * 10U) + (uint64_t)(*p - '0');
+
+		if (next > limit) {
+			return false;
+		}
+		result = (unsigned int)next;
+		p++;
+	}
+	*cursor = p;
+	*value = result;
+	return true;
+}
+
+static bool name_char(char c)
+{
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+	       c == '_';
+}
+
+/*
+ * Strict syntax of libcsp's CIDR table, checked before libcsp parses it. libcsp's
+ * sscanf parser accepts a negative netmask, an unchecked via address and trailing
+ * text after an entry; this rejects them. Entries: "addr[/mask] NAME[ via]",
+ * separated by commas, single spaces between fields.
+ */
+int kfsw_csp_route_table_syntax_check(const char *table, size_t *entry_count)
+{
+	const unsigned int max_node = csp_id_get_max_nodeid();
+	const unsigned int host_bits = csp_id_get_host_bits();
+	const char *p = table;
+	size_t entries = 0U;
+
+	if (table == NULL ||
+	    strnlen(table, KFSW_CSP_ROUTE_TABLE_MAX_LENGTH + 1U) >
+		    KFSW_CSP_ROUTE_TABLE_MAX_LENGTH ||
+	    table[0] == '\0') {
+		return CSP_ERR_INVAL;
+	}
+	for (;;) {
+		unsigned int number;
+		size_t name_length = 0U;
+
+		if (!parse_number(&p, max_node, &number)) {
+			return CSP_ERR_INVAL;
+		}
+		if (*p == '/') {
+			p++;
+			if (!parse_number(&p, host_bits, &number)) {
+				return CSP_ERR_INVAL;
+			}
+		}
+		if (*p++ != ' ') {
+			return CSP_ERR_INVAL;
+		}
+		while (name_char(*p)) {
+			p++;
+			name_length++;
+		}
+		if (name_length == 0U || name_length >= CSP_IFLIST_NAME_MAX) {
+			return CSP_ERR_INVAL;
+		}
+		if (*p == ' ') {
+			p++;
+			if (!parse_number(&p, max_node, &number)) {
+				return CSP_ERR_INVAL;
+			}
+		}
+		entries++;
+		if (*p == '\0') {
+			break;
+		}
+		if (*p++ != ',') {
+			return CSP_ERR_INVAL;
+		}
+	}
+	if (entries >= CONFIG_CSP_RTABLE_SIZE) {
+		return CSP_ERR_NOMEM;
+	}
+	if (entry_count != NULL) {
+		*entry_count = entries;
+	}
+	return CSP_ERR_NONE;
+}
+
 static int check_route_table(const char *route_table, size_t *entry_count)
 {
 	int entries;
@@ -75,9 +226,19 @@ static int check_route_table(const char *route_table, size_t *entry_count)
 		return CSP_ERR_INVAL;
 	}
 
+	size_t strict_entries;
+	int strict = kfsw_csp_route_table_syntax_check(route_table, &strict_entries);
+
+	if (strict != CSP_ERR_NONE) {
+		return strict;
+	}
 	entries = csp_rtable_check(route_table);
 	if (entries < 0) {
 		return entries;
+	}
+	/* Both parsers must agree on what the text holds. */
+	if ((size_t)entries != strict_entries) {
+		return CSP_ERR_INVAL;
 	}
 	/*
 	 * The pinned CIDR table clamps its insertion index, so a table that uses every
@@ -207,6 +368,13 @@ int kfsw_csp_init(void)
 	}
 #endif
 
+#if CONFIG_KFSW_CSP_ZMQ
+	result = kfsw_zmq_open();
+	if (result != CSP_ERR_NONE) {
+		return result;
+	}
+#endif
+
 	configure_loopback_address();
 
 	result = configure_routes();
@@ -248,10 +416,10 @@ int kfsw_csp_start(void)
 	return CSP_ERR_NONE;
 }
 
-void kfsw_csp_get_info(struct kfsw_csp_info *info)
+int kfsw_csp_get_info(struct kfsw_csp_info *info)
 {
 	if (info == NULL) {
-		return;
+		return -EINVAL;
 	}
 
 	info->address = CONFIG_KFSW_CSP_ADDRESS;
@@ -263,6 +431,7 @@ void kfsw_csp_get_info(struct kfsw_csp_info *info)
 	info->free_buffers = initialized ? csp_buffer_remaining() : 0;
 	info->libcsp = KFSW_LIBCSP_REVISION;
 	info->protocol = csp_conf.version;
+	return 0;
 }
 
 void kfsw_csp_visit_interfaces(kfsw_csp_interface_visitor_t visitor, void *context)
@@ -419,10 +588,10 @@ uint8_t kfsw_csp_get_rdp_trace(void)
 	return csp_dbg_rdp_print;
 }
 
-void kfsw_csp_get_counters(struct kfsw_csp_counters *counters)
+int kfsw_csp_get_counters(struct kfsw_csp_counters *counters)
 {
 	if (counters == NULL) {
-		return;
+		return -EINVAL;
 	}
 
 	counters->buffer_out = csp_dbg_buffer_out;
@@ -432,6 +601,7 @@ void kfsw_csp_get_counters(struct kfsw_csp_counters *counters)
 	counters->invalid_reply = csp_dbg_inval_reply;
 	counters->last_error = csp_dbg_errno;
 	counters->last_can_error = csp_dbg_can_errno;
+	return 0;
 }
 
 void kfsw_csp_clear_counters(void)

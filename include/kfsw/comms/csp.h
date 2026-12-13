@@ -14,6 +14,14 @@
 extern "C" {
 #endif
 
+struct csp_packet_s;
+/**
+ * Actual ingress of a received packet, valid until the caller frees it.
+ * Call only for packets returned by csp_read/csp_recvfrom, after CSP security
+ * checks. Returns NULL when unknown. Never resolves the reverse route.
+ */
+const char *kfsw_csp_packet_ingress(const struct csp_packet_s *packet);
+
 /**
  * @brief Print every packet the router receives and every packet this node sends.
  *
@@ -186,8 +194,8 @@ int kfsw_csp_init(void);
 /** Start the CSP router thread. */
 int kfsw_csp_start(void);
 
-/** Copy the current local CSP identity information. */
-void kfsw_csp_get_info(struct kfsw_csp_info *info);
+/** Copy the current local CSP identity information. Returns 0, or -EINVAL when @p info is NULL. */
+int kfsw_csp_get_info(struct kfsw_csp_info *info);
 
 /**
  * @brief Call @p visitor for each registered interface, under libcsp's lock.
@@ -216,8 +224,9 @@ void kfsw_csp_visit_routes(kfsw_csp_route_visitor_t visitor, void *context);
  */
 int kfsw_csp_route_lookup(uint16_t address, struct kfsw_csp_route_info *info);
 
-/** Copy libcsp's error counters. Safe before initialization; they read zero. */
-void kfsw_csp_get_counters(struct kfsw_csp_counters *counters);
+/** Copy libcsp's error counters. Safe before initialization; they read zero. Returns 0, or -EINVAL
+ * when @p counters is NULL. */
+int kfsw_csp_get_counters(struct kfsw_csp_counters *counters);
 
 /** Clear the error counters. */
 void kfsw_csp_clear_counters(void);
@@ -227,6 +236,17 @@ const char *kfsw_csp_error_name(uint8_t code);
 
 /** Name of a @ref kfsw_csp_counters last_can_error code, or "unknown". */
 const char *kfsw_csp_can_error_name(uint8_t code);
+
+/**
+ * @brief Strict syntax check of a route table, without resolving interfaces.
+ *
+ * Unsigned decimal fields only, within this CSP version's address and netmask
+ * limits; "addr[/mask] NAME[ via]" entries separated by commas; nothing else.
+ *
+ * @retval CSP_ERR_NONE and the entry count on success.
+ * @retval CSP_ERR_INVAL for malformed text; CSP_ERR_NOMEM for too many entries.
+ */
+int kfsw_csp_route_table_syntax_check(const char *table, size_t *entry_count);
 
 /**
  * @brief Check a route table without applying it.

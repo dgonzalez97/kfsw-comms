@@ -55,7 +55,7 @@ static int transmit(csp_iface_t *iface, uint16_t via, csp_packet_t *packet, int 
 int kfsw_uart_codec_register(const char *name, const struct kfsw_uart_codec *implementation)
 {
 	struct kfsw_csp_info info;
-	kfsw_csp_get_info(&info);
+	(void)kfsw_csp_get_info(&info);
 	if (name == NULL || implementation == NULL || implementation->encode == NULL ||
 	    implementation->decode == NULL || name[0] == '\0' || strlen(name) >= sizeof(selected)) {
 		return -EINVAL;

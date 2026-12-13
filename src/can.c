@@ -76,15 +76,15 @@ int kfsw_can_open(void)
 	return 0;
 }
 
-void kfsw_can_get_info(struct kfsw_can_info *info)
+int kfsw_can_get_info(struct kfsw_can_info *info)
 {
 	if (info == NULL) {
-		return;
+		return -EINVAL;
 	}
 	memset(info, 0, sizeof(*info));
 	info->bitrate = applied_bitrate;
 	if (can_interface == NULL) {
-		return;
+		return 0;
 	}
 	(void)strncpy(info->interface_name, CONFIG_KFSW_CSP_CAN_INTERFACE_NAME,
 		      sizeof(info->interface_name) - 1U);
@@ -92,6 +92,7 @@ void kfsw_can_get_info(struct kfsw_can_info *info)
 	info->prefix_length = (uint8_t)CONFIG_KFSW_CSP_CAN_PREFIX_LENGTH;
 	info->ready = true;
 	info->rx_passes = csp_can_rx_passes(can_interface);
+	return 0;
 }
 
 int kfsw_can_set_bitrate(uint32_t bitrate)
@@ -111,7 +112,7 @@ int kfsw_can_set_bitrate(uint32_t bitrate)
 		return 0;
 	}
 
-	kfsw_csp_get_info(&info);
+	(void)kfsw_csp_get_info(&info);
 	if (info.router_running) {
 		return -EBUSY;
 	}

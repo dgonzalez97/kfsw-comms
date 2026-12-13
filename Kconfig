@@ -116,6 +116,43 @@ config KFSW_CSP_ROUTE_TABLE
 	  names its links, for example "0/0 KISS". The pinned libcsp parser
 	  accepts at most 99 characters.
 
+config KFSW_CSP_ZMQ
+	bool "CSP over a Linux ZMQ proxy"
+	depends on BOARD_NATIVE_SIM
+	select POSIX_THREADS
+	help
+	  Linux target only: register libcsp's csp_if_zmqhub as ZMQ before
+	  loading routes. Requires the host libzmq development package and
+	  pkg-config. Off by default, including on MCU targets.
+	  Use an explicit route such as "0/0 ZMQ". Existing persistent routes
+	  and command authority use the interface name ZMQ. The native receive
+	  adapter polls at a PROVISIONAL 1 ms interval, rounded to kernel ticks.
+
+if KFSW_CSP_ZMQ
+
+config KFSW_CSP_ZMQ_HOST
+	string "ZMQ proxy host"
+	default "127.0.0.1"
+	help
+	  PROVISIONAL default: loopback. Hostname or IP of zmqproxy; bracket
+	  IPv6 literals. TCP transport has no authentication or encryption.
+
+config KFSW_CSP_ZMQ_PROXY_SUB_PORT
+	int "ZMQ proxy subscribe port (node TX)"
+	range 1 65535
+	default 6000
+	help
+	  PROVISIONAL default: 6000, libcsp's zmqproxy receive port.
+
+config KFSW_CSP_ZMQ_PROXY_PUB_PORT
+	int "ZMQ proxy publish port (node RX)"
+	range 1 65535
+	default 7000
+	help
+	  PROVISIONAL default: 7000, libcsp's zmqproxy transmit port.
+
+endif # KFSW_CSP_ZMQ
+
 config KFSW_CSP_KISS_UART
 	bool "CSP KISS interface over a Zephyr UART"
 	depends on SERIAL
@@ -126,6 +163,21 @@ config KFSW_CSP_KISS_UART
 	  of a kfsw,csp-kiss-uarts devicetree node; each child supplies a UART,
 	  unique interface name, and optional interface address/prefix length.
 
+config KFSW_CSP_UART_LINK_TEST
+	bool "Private KISS UART link test"
+	depends on KFSW_CSP_KISS_UART && UART_INTERRUPT_DRIVEN
+	depends on !KFSW_CSP_UART_INTERRUPT_DRIVEN || KFSW_CSP_UART_IRQ_TRANSPORT
+	default n
+	help
+	  Enable explicitly on both test endpoints. Supported with polling RX or
+	  the whole-frame IRQ transport, not the legacy interrupt RX path.
+	  Intercept KISS command 0x0E before libcsp and answer a bounded
+	  request/response on that UART. The command is a K-FSW extension for
+	  updated endpoints, not a general KISS command. A test reserves the
+	  UART transmitter for at most 1000 ms. Ordinary packets are rejected
+	  for that interval and are not queued. Disable it on a link whose far
+	  end still feeds every KISS command into libcsp.
+
 config KFSW_CSP_UART_INTERRUPT_DRIVEN
 	bool "Use interrupt-driven CSP UART receive"
 	depends on KFSW_CSP_KISS_UART && UART_INTERRUPT_DRIVEN
@@ -134,6 +186,87 @@ config KFSW_CSP_UART_INTERRUPT_DRIVEN
 	  libcsp's maintained KISS decoder. Physical UART profiles should enable
 	  this to avoid overruns in libcsp's polling Zephyr USART backend. Native
 	  PTY profiles continue to use libcsp's USART integration directly.
+
+config KFSW_CSP_UART_IRQ_TRANSPORT
+	bool "Whole-frame interrupt TX and deferred RX (B042)"
+	depends on KFSW_CSP_UART_INTERRUPT_DRIVEN
+	default y
+	help
+	  Admit whole KISS frames without polling the transmitter in the caller.
+	  FIFO transmission and wire completion use UART callbacks. PL011 invokes
+	  callbacks synchronously in TX enable; each callback disables TX and the
+	  deadline timer retries at a PROVISIONAL 1 ms interval, rounded to ticks.
+	  STM32 keeps its hardware TC interrupt without timed TX retries.
+	  RX interrupts schedule bounded polling and KISS parsing in worker context;
+	  no FIFO reads or KISS parsing run in the RX interrupt handler. The device
+	  must support both interrupt TX and uart_poll_in. Native PTY profiles keep
+	  libcsp's polling USART backend.
+
+	  Off: interrupt RX feeds libcsp's KISS decoder directly and TX polls
+	  the transmitter in the caller (the transport before B042), with no
+	  per-link frame queue. The Pico W uses that, for RAM. The UART link
+	  test is unavailable on this transport.
+
+if KFSW_CSP_UART_IRQ_TRANSPORT
+
+config KFSW_CSP_UART_TX_QUEUE_DEPTH
+	int "UART whole-frame TX capacity per link"
+	default 4
+	range 1 16
+	help
+	  PROVISIONAL default pending owner approval: four complete encoded frames,
+	  including the active frame. Full queues reject a whole frame immediately.
+
+config KFSW_CSP_UART_TX_CALLER_WAIT_MS
+	int "Maximum UART TX admission lock wait in milliseconds"
+	default 0
+	range 0 20
+	help
+	  PROVISIONAL default pending owner approval: zero milliseconds of caller
+	  blocking. Encoding is bounded by the CSP buffer size. Queue admission
+	  never waits for UART hardware or capacity. Contending callers may wait
+	  for the encoder lock; interrupt callers are rejected. Nonzero waits are
+	  rounded to kernel ticks, with additional scheduler latency.
+
+config KFSW_CSP_UART_TX_DEADLINE_MS
+	int "UART frame completion deadline in milliseconds"
+	default 1000
+	range 10 10000
+	help
+	  PROVISIONAL default pending owner approval: 1000 ms from admission,
+	  including queue time, until hardware reports the final stop bit sent.
+	  A deadline or FIFO error fails all queued frames and disables TX until
+	  reboot: Zephyr's portable interrupt API cannot purge a partial frame.
+
+config KFSW_CSP_UART_RX_BATCH_SIZE
+	int "UART deferred RX byte capacity per link"
+	default 256
+	range 16 1024
+	help
+	  PROVISIONAL default pending owner approval: 256 bytes per worker batch.
+	  RX interrupts stay masked while batches drain with uart_poll_in. A full
+	  batch resubmits work, allowing other system work to run. The hardware
+	  FIFO retains bytes until the worker runs; overruns count as RX errors.
+
+config KFSW_CSP_UART_RX_ISR_BUDGET_US
+	int "UART RX interrupt budget target in microseconds"
+	default 100
+	range 1 1000
+	help
+	  PROVISIONAL acceptance target pending owner approval: 100 us for RX
+	  notification, excluding simultaneous TX service. RX does constant work
+	  independent of incoming byte count. Verify the target on each board.
+
+config KFSW_CSP_UART_THROUGHPUT_TOLERANCE_PERCENT
+	int "UART throughput regression tolerance in percent"
+	default 5
+	range 0 25
+	help
+	  PROVISIONAL acceptance target pending owner approval: at most 5 percent
+	  sustained goodput regression against the prior transport at identical
+	  baud, payload, escaping and offered load. Requires board measurements.
+
+endif # KFSW_CSP_UART_IRQ_TRANSPORT
 
 config KFSW_CSP_UART_CODEC
 	bool "Packet codec on a KISS interface"
