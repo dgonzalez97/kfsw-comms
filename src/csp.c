@@ -102,7 +102,6 @@ const char *kfsw_csp_packet_ingress(const csp_packet_t *packet)
 static bool initialized;
 static bool stack_initialized;
 static bool router_running;
-static kfsw_csp_clock_authorizer_t clock_authorizer;
 static K_MUTEX_DEFINE(lifecycle_lock);
 
 /* Revision reported by csp ident until the composition sets it. */
@@ -321,15 +320,6 @@ static void kfsw_csp_router(void *arg1, void *arg2, void *arg3)
 K_THREAD_DEFINE(kfsw_csp_router_thread, CONFIG_KFSW_CSP_ROUTER_STACK_SIZE, kfsw_csp_router, NULL,
 		NULL, NULL, CONFIG_KFSW_CSP_ROUTER_PRIORITY, 0, SYS_FOREVER_MS);
 
-int kfsw_csp_set_clock_authorizer(kfsw_csp_clock_authorizer_t authorizer)
-{
-	if (stack_initialized) {
-		return -EBUSY;
-	}
-	clock_authorizer = authorizer;
-	return 0;
-}
-
 static void cmp_service(csp_packet_t *packet)
 {
 	if (packet->length < sizeof(struct csp_cmp_header)) {
@@ -350,10 +340,7 @@ static void cmp_service(csp_packet_t *packet)
 		const struct csp_cmp_clock_msg *message =
 			(const struct csp_cmp_clock_msg *)packet->data;
 
-		if (be32toh(message->clock.tv_sec) != 0U &&
-		    (header->type != CSP_CMP_REQUEST || clock_authorizer == NULL ||
-		     !clock_authorizer(packet->id.src, kfsw_csp_packet_ingress(packet),
-				       (packet->id.flags & CSP_FHMAC) != 0U))) {
+		if (be32toh(message->clock.tv_sec) != 0U) {
 			csp_buffer_free(packet);
 			return;
 		}
