@@ -188,6 +188,20 @@ typedef bool (*kfsw_csp_route_visitor_t)(const struct kfsw_csp_route_info *route
  */
 void kfsw_csp_set_revision(const char *revision);
 
+/** Decide whether a received CMP clock write has mission authority. */
+typedef bool (*kfsw_csp_clock_authorizer_t)(uint16_t node, const char *interface,
+					    bool authenticated);
+
+/**
+ * Register the CMP clock-write policy before the first kfsw_csp_init() call.
+ * Without a policy all received clock writes are refused; reads stay open.
+ * The callback runs on the router, after CSP security checks, and must not
+ * block. The interface is the actual ingress name, or NULL when unknown. Local
+ * clock setters bypass this policy. Refused CMP writes receive no reply.
+ * @retval -EBUSY libcsp initialization has already begun.
+ */
+int kfsw_csp_set_clock_authorizer(kfsw_csp_clock_authorizer_t authorizer);
+
 /** Initialize libcsp, the configured interfaces, and static routes once. */
 int kfsw_csp_init(void);
 
