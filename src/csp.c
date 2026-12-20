@@ -669,6 +669,23 @@ const char *kfsw_csp_can_error_name(uint8_t code)
 	}
 }
 
+/*
+ * CMP peek and poke reach csp_cmp_memcpy() with an address and length taken
+ * straight from the packet. libcsp's weak version is a plain memcpy, which
+ * would let any node that reaches the management port read or write memory.
+ * Refuse both. The handler turns the error into a dropped request. The 64-bit
+ * V2 variants already fail in libcsp. This lives in csp.c so the linker always
+ * pulls it in: the file defines kfsw_csp_init(), so the strong symbol is seen
+ * whether or not libcsp's weak one is scanned first.
+ */
+int csp_cmp_memcpy(csp_memptr_t to, csp_const_memptr_t from, size_t size)
+{
+	ARG_UNUSED(to);
+	ARG_UNUSED(from);
+	ARG_UNUSED(size);
+	return CSP_ERR_DRIVER;
+}
+
 #if CONFIG_KFSW_CSP_CLOCK_RTC
 /*
  * RTC-backed versions of libcsp's weak clock hooks, so the time survives a
