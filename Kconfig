@@ -107,8 +107,12 @@ config KFSW_CSP_REVISION
 
 config KFSW_CSP_ROUTE_TABLE
 	string "Static CSP route table"
+	default "0/1 CAN,0/0 KISS" if KFSW_CSP_CAN && KFSW_CSP_KISS_UART && KFSW_CSP_VERSION_1
+	default "0/10 CAN,0/0 KISS" if KFSW_CSP_CAN && KFSW_CSP_KISS_UART
 	default ""
 	help
+	  With both CAN and KISS the default sends nodes 0 to 15, the spacecraft,
+	  to CAN, and ground nodes 16 to 31 and every other address to KISS.
 	  Optional libcsp-native route table loaded after all interfaces are
 	  registered. The format is a comma-separated list of
 	  "destination[/prefix-length] interface [via]" entries. An empty value
