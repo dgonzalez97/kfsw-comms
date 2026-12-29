@@ -1,6 +1,6 @@
 menu "K-FSW communications"
 
-config KFSW_CSP
+menuconfig KFSW_CSP
 	bool "K-FSW Cubesat Space Protocol"
 	select LIBCSP
 	select CSP_USE_RTABLE
@@ -47,7 +47,7 @@ config KFSW_CSP_ADDRESS
 	  CSP node address assigned to this K-FSW image. The highest address of
 	  the selected protocol version is broadcast and cannot be assigned.
 
-config KFSW_CSP_HMAC
+menuconfig KFSW_CSP_HMAC
 	bool "Authenticate CSP traffic with an HMAC"
 	select CSP_USE_HMAC
 	help
@@ -116,7 +116,7 @@ config KFSW_CSP_ROUTE_TABLE
 	  names its links, for example "0/0 KISS". The pinned libcsp parser
 	  accepts at most 99 characters.
 
-config KFSW_CSP_ZMQ
+menuconfig KFSW_CSP_ZMQ
 	bool "CSP over a Linux ZMQ proxy"
 	depends on BOARD_NATIVE_SIM
 	select POSIX_THREADS
@@ -153,7 +153,7 @@ config KFSW_CSP_ZMQ_PROXY_PUB_PORT
 
 endif # KFSW_CSP_ZMQ
 
-config KFSW_CSP_KISS_UART
+menuconfig KFSW_CSP_KISS_UART
 	bool "CSP KISS interface over a Zephyr UART"
 	depends on SERIAL
 	help
@@ -178,7 +178,7 @@ config KFSW_CSP_UART_LINK_TEST
 	  for that interval and are not queued. Disable it on a link whose far
 	  end still feeds every KISS command into libcsp.
 
-config KFSW_CSP_UART_INTERRUPT_DRIVEN
+menuconfig KFSW_CSP_UART_INTERRUPT_DRIVEN
 	bool "Use interrupt-driven CSP UART receive"
 	depends on KFSW_CSP_KISS_UART && UART_INTERRUPT_DRIVEN
 	help
@@ -187,7 +187,7 @@ config KFSW_CSP_UART_INTERRUPT_DRIVEN
 	  this to avoid overruns in libcsp's polling Zephyr USART backend. Native
 	  PTY profiles continue to use libcsp's USART integration directly.
 
-config KFSW_CSP_UART_IRQ_TRANSPORT
+menuconfig KFSW_CSP_UART_IRQ_TRANSPORT
 	bool "Whole-frame interrupt TX and deferred RX (B042)"
 	depends on KFSW_CSP_UART_INTERRUPT_DRIVEN
 	default y
@@ -268,7 +268,7 @@ config KFSW_CSP_UART_THROUGHPUT_TOLERANCE_PERCENT
 
 endif # KFSW_CSP_UART_IRQ_TRANSPORT
 
-config KFSW_CSP_UART_CODEC
+menuconfig KFSW_CSP_UART_CODEC
 	bool "Packet codec on a KISS interface"
 	depends on KFSW_CSP_KISS_UART
 	help
@@ -293,7 +293,7 @@ config KFSW_CSP_UART_CODEC_PRIORITY
 	default 3
 	range 1 15
 
-config KFSW_CSP_CAN
+menuconfig KFSW_CSP_CAN
 	bool "CSP over CAN"
 	depends on CAN
 	# libcsp's CAN driver waits on k_event.
