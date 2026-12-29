@@ -102,6 +102,7 @@ const char *kfsw_csp_packet_ingress(const csp_packet_t *packet)
 static bool initialized;
 static bool stack_initialized;
 static bool router_running;
+static kfsw_csp_clock_authorizer_t clock_authorizer;
 static K_MUTEX_DEFINE(lifecycle_lock);
 
 /* Revision reported by csp ident until the composition sets it. */
@@ -320,6 +321,46 @@ static void kfsw_csp_router(void *arg1, void *arg2, void *arg3)
 K_THREAD_DEFINE(kfsw_csp_router_thread, CONFIG_KFSW_CSP_ROUTER_STACK_SIZE, kfsw_csp_router, NULL,
 		NULL, NULL, CONFIG_KFSW_CSP_ROUTER_PRIORITY, 0, SYS_FOREVER_MS);
 
+int kfsw_csp_set_clock_authorizer(kfsw_csp_clock_authorizer_t authorizer)
+{
+	if (stack_initialized) {
+		return -EBUSY;
+	}
+	clock_authorizer = authorizer;
+	return 0;
+}
+
+static void cmp_service(csp_packet_t *packet)
+{
+	if (packet->length < sizeof(struct csp_cmp_header)) {
+		csp_buffer_free(packet);
+		return;
+	}
+	const struct csp_cmp_header *header = (const struct csp_cmp_header *)packet->data;
+
+	if (header->code == CSP_CMP_ROUTE_SET_V1 || header->code == CSP_CMP_ROUTE_SET_V2) {
+		csp_buffer_free(packet);
+		return;
+	}
+	if (header->code == CSP_CMP_CLOCK) {
+		if (packet->length < sizeof(struct csp_cmp_clock_msg)) {
+			csp_buffer_free(packet);
+			return;
+		}
+		const struct csp_cmp_clock_msg *message =
+			(const struct csp_cmp_clock_msg *)packet->data;
+
+		if (be32toh(message->clock.tv_sec) != 0U &&
+		    (header->type != CSP_CMP_REQUEST || clock_authorizer == NULL ||
+		     !clock_authorizer(packet->id.src, kfsw_csp_packet_ingress(packet),
+				       (packet->id.flags & CSP_FHMAC) != 0U))) {
+			csp_buffer_free(packet);
+			return;
+		}
+	}
+	csp_service_handler(packet);
+}
+
 int kfsw_csp_init(void)
 {
 	int result;
@@ -388,7 +429,7 @@ int kfsw_csp_init(void)
 	}
 
 	/* Management port, which answers csp ident. */
-	result = csp_bind_callback(csp_service_handler, CSP_CMP);
+	result = csp_bind_callback(cmp_service, CSP_CMP);
 	if (result != CSP_ERR_NONE) {
 		return result;
 	}
@@ -667,6 +708,23 @@ const char *kfsw_csp_can_error_name(uint8_t code)
 	default:
 		return "unknown";
 	}
+}
+
+/*
+ * CMP peek and poke reach csp_cmp_memcpy() with an address and length taken
+ * straight from the packet. libcsp's weak version is a plain memcpy, which
+ * would let any node that reaches the management port read or write memory.
+ * Refuse both. The handler turns the error into a dropped request. The 64-bit
+ * V2 variants already fail in libcsp. This lives in csp.c so the linker always
+ * pulls it in: the file defines kfsw_csp_init(), so the strong symbol is seen
+ * whether or not libcsp's weak one is scanned first.
+ */
+int csp_cmp_memcpy(csp_memptr_t to, csp_const_memptr_t from, size_t size)
+{
+	ARG_UNUSED(to);
+	ARG_UNUSED(from);
+	ARG_UNUSED(size);
+	return CSP_ERR_DRIVER;
 }
 
 #if CONFIG_KFSW_CSP_CLOCK_RTC
