@@ -13,6 +13,7 @@ at `third_party/libcsp`. Check `k-fsw/west.yml` for the revision and the fork's
 | `KFSW_CSP` | The stack itself: libcsp, the static route table and the router |
 | `KFSW_CSP_KISS_UART` | KISS framing over a UART, one interface per line |
 | `KFSW_CSP_CAN` | CSP over CAN, splitting packets across frames; needs `CAN` |
+| `KFSW_CSP_ZMQ` | CSP through a ZMQ proxy; `native_sim` on Linux only |
 | `KFSW_CSP_HMAC` | A four-byte HMAC-SHA1 tag on what this node sends, verified on what arrives carrying one |
 | `KFSW_CSP_VERSION_1` / `_2` | The wire version: 4-byte header and 5-bit addresses, or 6-byte and 14-bit |
 
@@ -151,6 +152,10 @@ framing and packet ownership; it does not protect other interfaces.
 through CMP.
 Counts can wrap and change during a read. A timeout does not distinguish an
 unknown interface from a lost request or reply.
+
+CMP memory reads, memory writes and route changes from another node are
+dropped. A CMP clock write needs the function set with
+`kfsw_csp_set_clock_authorizer()` to accept it.
 
 ## Packet buffers
 

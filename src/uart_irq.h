@@ -19,6 +19,8 @@ struct kfsw_uart_irq {
 	csp_iface_t *iface;
 	struct k_spinlock lock;
 	struct k_mutex encoder_lock;
+	/** Given for every frame that leaves the queue. */
+	struct k_sem slot_free;
 	struct k_timer deadline_timer;
 	struct k_work rx_work;
 	struct kfsw_uart_frame staging;

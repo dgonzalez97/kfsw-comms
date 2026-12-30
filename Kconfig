@@ -80,9 +80,10 @@ config KFSW_CSP_HMAC_KEY_FILE
 config KFSW_CSP_HMAC_REQUIRE
 	bool "Refuse unsigned traffic on the ports that change state"
 	help
-	  Commanding, remote execution, parameter writes, file transfer and
-	  firmware update stop accepting unsigned packets. Reads stay open:
-	  signing telemetry protects nothing and costs every query.
+	  Commanding, remote execution, file transfer and firmware update stop
+	  accepting unsigned packets. Remote parameter writes are not covered,
+	  because that server has no socket of its own to set the rule on. Reads
+	  stay open: signing telemetry protects nothing and costs every query.
 
 	  A node that enforces this and whose key is wrong cannot be commanded
 	  at all. Fly the signing step first, read the counters, and set this
@@ -215,7 +216,20 @@ config KFSW_CSP_UART_TX_QUEUE_DEPTH
 	range 1 16
 	help
 	  PROVISIONAL default pending owner approval: four complete encoded frames,
-	  including the active frame. Full queues reject a whole frame immediately.
+	  including the active frame. When the queue is full a local sender waits
+	  up to KFSW_CSP_UART_TX_SLOT_WAIT_MS; other frames are rejected at once.
+
+config KFSW_CSP_UART_TX_SLOT_WAIT_MS
+	int "Maximum wait of a local sender for a free UART TX frame in milliseconds"
+	default 200
+	range 0 1000
+	help
+	  PROVISIONAL default pending owner approval. An answer of many packets,
+	  such as a log read, is produced faster than the UART sends it. Without
+	  a wait everything past the queue depth is lost. A full frame takes up
+	  to 46 ms at 115200 baud; raise this for slower links. The CSP router
+	  never waits, so forwarded packets and ping replies are rejected as
+	  before when the queue is full.
 
 config KFSW_CSP_UART_TX_CALLER_WAIT_MS
 	int "Maximum UART TX admission lock wait in milliseconds"
@@ -223,10 +237,10 @@ config KFSW_CSP_UART_TX_CALLER_WAIT_MS
 	range 0 20
 	help
 	  PROVISIONAL default pending owner approval: zero milliseconds of caller
-	  blocking. Encoding is bounded by the CSP buffer size. Queue admission
-	  never waits for UART hardware or capacity. Contending callers may wait
-	  for the encoder lock; interrupt callers are rejected. Nonzero waits are
-	  rounded to kernel ticks, with additional scheduler latency.
+	  blocking. Encoding is bounded by the CSP buffer size. Contending callers
+	  may wait for the encoder lock; interrupt callers are rejected. Nonzero
+	  waits are rounded to kernel ticks, with additional scheduler latency.
+	  The wait for a free frame is KFSW_CSP_UART_TX_SLOT_WAIT_MS.
 
 config KFSW_CSP_UART_TX_DEADLINE_MS
 	int "UART frame completion deadline in milliseconds"
