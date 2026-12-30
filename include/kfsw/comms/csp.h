@@ -67,7 +67,8 @@ struct kfsw_csp_info {
 /**
  * Connection options for traffic this node originates. Signing is the whole of
  * phase one: a peer that holds the key can tell this node's traffic apart from
- * anybody else's, and nothing is refused yet.
+ * anybody else's. Unsigned traffic is refused only with
+ * CONFIG_KFSW_CSP_HMAC_REQUIRE.
  */
 #if CONFIG_KFSW_CSP_HMAC
 #define KFSW_CSP_AUTHENTICATED_CONNECTION CSP_O_HMAC

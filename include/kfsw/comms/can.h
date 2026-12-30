@@ -41,6 +41,11 @@ struct kfsw_can_info {
 	uint8_t prefix_length;
 	/** True once the controller is open and handed to libcsp. */
 	bool ready;
+	/**
+	 * False while the controller refuses to start, for example because the bus
+	 * is shorted. The start is tried again about once a second.
+	 */
+	bool started;
 	/** Wrapping idle-inclusive RX progress; freezes when the receiver stalls. */
 	uint32_t rx_passes;
 };
@@ -58,7 +63,8 @@ struct kfsw_can_test_result {
  *
  * Called by the CSP lifecycle after the router exists and before it starts.
  * Returns 0 on success, a negative errno if the controller is missing or
- * refuses the configured bitrate.
+ * refuses the configured bitrate. A controller that cannot start yet is still
+ * registered and tried again; see kfsw_can_info::started.
  */
 int kfsw_can_open(void);
 
