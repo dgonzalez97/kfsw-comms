@@ -91,6 +91,7 @@ int kfsw_can_get_info(struct kfsw_can_info *info)
 	info->address = (uint16_t)CONFIG_KFSW_CSP_ADDRESS;
 	info->prefix_length = (uint8_t)CONFIG_KFSW_CSP_CAN_PREFIX_LENGTH;
 	info->ready = true;
+	info->started = csp_can_is_started(can_interface);
 	info->rx_passes = csp_can_rx_passes(can_interface);
 	return 0;
 }

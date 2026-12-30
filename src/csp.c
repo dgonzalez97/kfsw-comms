@@ -330,6 +330,19 @@ int kfsw_csp_set_clock_authorizer(kfsw_csp_clock_authorizer_t authorizer)
 	return 0;
 }
 
+/* A ping is answered with a ping. If both ports are service ports the answer is
+ * a new request, and one packet would keep two nodes, or this node and its own
+ * loopback, busy for ever. Clients always send from a higher port.
+ */
+static void ping_service(csp_packet_t *packet)
+{
+	if (packet->id.sport <= CSP_UPTIME) {
+		csp_buffer_free(packet);
+		return;
+	}
+	csp_service_handler(packet);
+}
+
 static void cmp_service(csp_packet_t *packet)
 {
 	if (packet->length < sizeof(struct csp_cmp_header)) {
@@ -423,7 +436,7 @@ int kfsw_csp_init(void)
 		return result;
 	}
 
-	result = csp_bind_callback(csp_service_handler, CSP_PING);
+	result = csp_bind_callback(ping_service, CSP_PING);
 	if (result != CSP_ERR_NONE) {
 		return result;
 	}
