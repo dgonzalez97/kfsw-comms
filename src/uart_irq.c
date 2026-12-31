@@ -267,10 +267,12 @@ static bool queue_full(struct kfsw_uart_irq *transport)
 	return full;
 }
 
-/* Take the encoder lock. A local sender also waits for room in the queue; the
- * router must keep going. Returns false when the lock was not taken in time.
+/* Take a sender's lock. A local sender also waits for room in the queue, without
+ * the lock; the router must keep going. Returns false when the lock was not taken
+ * in time.
  */
-static bool lock_encoder(struct kfsw_uart_irq *transport, int from_me)
+bool kfsw_uart_irq_lock_sender(struct kfsw_uart_irq *transport, struct k_mutex *lock,
+			       k_timeout_t timeout, int from_me)
 {
 	bool may_wait = from_me && k_current_get() != kfsw_csp_router_thread;
 	k_timepoint_t end = sys_timepoint_calc(K_MSEC(CONFIG_KFSW_CSP_UART_TX_SLOT_WAIT_MS));
@@ -281,15 +283,13 @@ static bool lock_encoder(struct kfsw_uart_irq *transport, int from_me)
 			may_wait =
 				k_sem_take(&transport->slot_free, sys_timepoint_timeout(end)) == 0;
 		}
-		if (k_mutex_lock(&transport->encoder_lock,
-				 K_MSEC(CONFIG_KFSW_CSP_UART_TX_CALLER_WAIT_MS)) != 0) {
+		if (k_mutex_lock(lock, timeout) != 0) {
 			return false;
 		}
-		/* Frames are only added under this lock, so the room cannot be lost now. */
 		if (!may_wait || !queue_full(transport)) {
 			return true;
 		}
-		k_mutex_unlock(&transport->encoder_lock);
+		k_mutex_unlock(lock);
 	}
 }
 
@@ -301,7 +301,10 @@ int kfsw_uart_irq_send(csp_iface_t *iface, uint16_t via, csp_packet_t *packet, i
 	bool start_tx = false;
 
 	ARG_UNUSED(via);
-	if (k_is_in_isr() || !lock_encoder(transport, from_me)) {
+	/* Frames are only added under this lock, so room found with it stays. */
+	if (k_is_in_isr() ||
+	    !kfsw_uart_irq_lock_sender(transport, &transport->encoder_lock,
+				       K_MSEC(CONFIG_KFSW_CSP_UART_TX_CALLER_WAIT_MS), from_me)) {
 		atomic_inc(&transport->rejected);
 		return CSP_ERR_TX;
 	}

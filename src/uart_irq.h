@@ -54,6 +54,8 @@ struct kfsw_uart_irq {
 
 int kfsw_uart_irq_open(struct kfsw_uart_irq *transport, const struct device *device,
 		       csp_iface_t *iface);
+bool kfsw_uart_irq_lock_sender(struct kfsw_uart_irq *transport, struct k_mutex *lock,
+			       k_timeout_t timeout, int from_me);
 int kfsw_uart_irq_send(csp_iface_t *iface, uint16_t via, csp_packet_t *packet, int from_me);
 
 #endif

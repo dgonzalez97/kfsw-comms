@@ -151,7 +151,9 @@ The module owns the key, sessions and encryption settings. Comms queues
 received packets for decoding outside the UART interrupt handler and passes
 accepted packets to the router.
 
-Transmit encoding runs in the sending thread. The codec keeps libcsp's KISS
+Transmit encoding runs in the sending thread. Packets leave in the order they were
+encoded, because the peer refuses a sequence number below the last one as a
+replay. The codec keeps libcsp's KISS
 framing and packet ownership; it does not protect other interfaces.
 
 ## Diagnostics
