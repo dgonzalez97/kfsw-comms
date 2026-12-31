@@ -162,9 +162,15 @@ BUILD_ASSERT(CONFIG_CSP_UART_RX_THREAD_NUM >= ARRAY_SIZE(uart_configs),
 static struct kfsw_uart_context uart_contexts[ARRAY_SIZE(uart_configs)];
 static bool opened;
 static int open_result;
+static uint8_t open_count;
 
+/* Mistakes in the configuration. They refuse every link before one is open. */
 static int preflight(void)
 {
+#if CONFIG_KFSW_CSP_UART_CODEC
+	bool codec_link = false;
+#endif
+
 	for (size_t i = 0U; i < ARRAY_SIZE(uart_configs); ++i) {
 		const struct kfsw_uart_config *config = &uart_configs[i];
 		const size_t length = route_name_length(config->interface_name);
@@ -172,7 +178,6 @@ static int preflight(void)
 		if (length == 0U || config->interface_name[length] != '\0' ||
 		    config->address > csp_id_get_max_nodeid() ||
 		    config->prefix_length > csp_id_get_host_bits() ||
-		    !device_is_ready(config->device) ||
 		    csp_iflist_get_by_name(config->interface_name) != NULL) {
 			return CSP_ERR_INVAL;
 		}
@@ -184,8 +189,17 @@ static int preflight(void)
 				return CSP_ERR_INVAL;
 			}
 		}
+#if CONFIG_KFSW_CSP_UART_CODEC
+		codec_link |= kfsw_uart_codec_selects(config->interface_name);
+#endif
 	}
 
+#if CONFIG_KFSW_CSP_UART_CODEC
+	/* The link that should be protected would carry plain packets. */
+	if (!codec_link) {
+		return -ENODEV;
+	}
+#endif
 	return CSP_ERR_NONE;
 }
 
@@ -194,7 +208,12 @@ static int configure_device(const struct kfsw_uart_config *config)
 	/*
 	 * Native PTYs return ENOSYS; baud and framing are set by the host bridge.
 	 */
-	int result = uart_configure(config->device, &config->serial);
+	int result;
+
+	if (!device_is_ready(config->device)) {
+		return CSP_ERR_DRIVER;
+	}
+	result = uart_configure(config->device, &config->serial);
 
 	if (result != 0 && result != -ENOSYS) {
 		return CSP_ERR_DRIVER;
@@ -355,50 +374,51 @@ static int open_context(struct kfsw_uart_context *context)
 #endif
 }
 
-int kfsw_uart_open_all(void)
+static int open_link(struct kfsw_uart_context *context)
 {
-	int result;
+	int result = configure_device(context->config);
 
-	/* The USART driver cannot close contexts after a partial open. */
-	if (opened || open_result != CSP_ERR_NONE) {
-		return open_result;
+	if (result == CSP_ERR_NONE) {
+		result = open_context(context);
 	}
-
-	result = preflight();
+#if CONFIG_KFSW_CSP_UART_CODEC
+	if (result == CSP_ERR_NONE) {
+		result = kfsw_uart_codec_attach(context->interface);
+	}
+#endif
 	if (result != CSP_ERR_NONE) {
+		/* No route may use this link. A receiver that did open finds no
+		 * interface and discards its bytes. */
+		csp_iflist_remove(context->interface);
+		context->interface = NULL;
 		return result;
 	}
-
-	for (size_t i = 0U; i < ARRAY_SIZE(uart_configs); ++i) {
-		result = configure_device(&uart_configs[i]);
-		if (result != CSP_ERR_NONE) {
-			return result;
-		}
-	}
-
-	for (size_t i = 0U; i < ARRAY_SIZE(uart_configs); ++i) {
-		uart_contexts[i].config = &uart_configs[i];
-		open_result = open_context(&uart_contexts[i]);
-		if (open_result != CSP_ERR_NONE) {
-			return open_result;
-		}
-		uart_contexts[i].receiver_opened = true;
-#if CONFIG_KFSW_CSP_UART_CODEC
-		open_result = kfsw_uart_codec_attach(uart_contexts[i].interface);
-		if (open_result != 0) {
-			return open_result;
-		}
-#endif
-	}
-
-#if CONFIG_KFSW_CSP_UART_CODEC
-	open_result = kfsw_uart_codec_check();
-	if (open_result != 0) {
-		return open_result;
-	}
-#endif
-	opened = true;
+	context->receiver_opened = true;
 	return CSP_ERR_NONE;
+}
+
+int kfsw_uart_open_all(uint8_t *open_links, uint8_t *failed_links)
+{
+	/* The USART driver cannot close a context, so nothing is opened twice. */
+	if (!opened) {
+		opened = true;
+		open_result = preflight();
+		if (open_result == CSP_ERR_NONE) {
+			for (size_t i = 0U; i < ARRAY_SIZE(uart_configs); ++i) {
+				uart_contexts[i].config = &uart_configs[i];
+				const int result = open_link(&uart_contexts[i]);
+
+				if (result == CSP_ERR_NONE) {
+					open_count++;
+				} else if (open_result == CSP_ERR_NONE) {
+					open_result = result;
+				}
+			}
+		}
+	}
+	*open_links = open_count;
+	*failed_links = (uint8_t)(ARRAY_SIZE(uart_configs) - open_count);
+	return open_result;
 }
 
 static void get_info_at(size_t index, struct kfsw_uart_info *info)

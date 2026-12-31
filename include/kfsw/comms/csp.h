@@ -62,6 +62,9 @@ struct kfsw_csp_info {
 	size_t free_buffers;  /**< Free packet buffers. */
 	const char *libcsp;   /**< libcsp tag, from git describe of the pinned fork. */
 	uint8_t protocol;     /**< CSP protocol version on the wire, 1 or 2. */
+	uint8_t failed_links; /**< Configured links that did not open. */
+	/** Entries left out of the loaded route table because their link did not open. */
+	uint8_t skipped_routes;
 };
 
 /**
@@ -201,7 +204,13 @@ typedef bool (*kfsw_csp_clock_authorizer_t)(uint16_t node, const char *interface
  */
 int kfsw_csp_set_clock_authorizer(kfsw_csp_clock_authorizer_t authorizer);
 
-/** Initialize libcsp, the configured interfaces, and static routes once. */
+/**
+ * Initialize libcsp, the configured interfaces, and static routes once.
+ *
+ * Every link is opened on its own. One that fails is counted in
+ * kfsw_csp_info.failed_links, and the compiled routes that name it are left
+ * out. The call fails only when links are configured and none opened.
+ */
 int kfsw_csp_init(void);
 
 /** Start the CSP router thread. */
@@ -275,7 +284,13 @@ int kfsw_csp_route_table_check(const char *route_table, size_t *entry_count);
  *
  * @param route_table Table in libcsp's CIDR syntax.
  *
+ * An unknown interface name refuses the table. After a link failed to open,
+ * entries with an unknown name are left out instead, counted in
+ * kfsw_csp_info.skipped_routes, and the rest are loaded.
+ *
  * @retval 0 The table is loaded.
+ * @retval CSP_ERR_DRIVER Every entry names a link that did not open; routes
+ *         remain unchanged.
  * @retval CSP_ERR_NOTSUP The router is running; routes remain unchanged.
  * @retval CSP_ERR_INVAL CSP is not initialized or the table is invalid.
  * @return A negative libcsp error when the table is malformed, too large for
