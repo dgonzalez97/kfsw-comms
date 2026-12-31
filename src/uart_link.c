@@ -170,16 +170,10 @@ void kfsw_uart_kiss_feed(struct kfsw_uart_kiss_parser *parser, const uint8_t *da
 			break;
 		case KFSW_KISS_CSP:
 			emit_csp(parser, csp, csp_capacity, &copied, byte);
-			if (byte == KFSW_KISS_FESC) {
-				parser->state = KFSW_KISS_CSP_ESC;
-			} else if (byte == KFSW_KISS_FEND) {
+			if (byte == KFSW_KISS_FEND) {
 				/* This delimiter also opens the next frame. */
 				parser->state = KFSW_KISS_CMD;
 			}
-			break;
-		case KFSW_KISS_CSP_ESC:
-			emit_csp(parser, csp, csp_capacity, &copied, byte);
-			parser->state = KFSW_KISS_CSP;
 			break;
 		case KFSW_KISS_LINK:
 			if (byte == KFSW_KISS_FEND) {
@@ -209,9 +203,12 @@ void kfsw_uart_kiss_feed(struct kfsw_uart_kiss_parser *parser, const uint8_t *da
 			} else {
 				parser->overflow = false;
 				parser->body_len = 0U;
-				parser->malformed++;
-				parser->state =
-					byte == KFSW_KISS_FEND ? KFSW_KISS_CMD : KFSW_KISS_DROP;
+				if (byte == KFSW_KISS_FEND) {
+					parser->malformed++;
+					parser->state = KFSW_KISS_CMD;
+				} else {
+					parser->state = KFSW_KISS_DROP;
+				}
 				break;
 			}
 			if (parser->body_len >= KFSW_UART_LINK_BODY_SIZE) {
@@ -222,15 +219,10 @@ void kfsw_uart_kiss_feed(struct kfsw_uart_kiss_parser *parser, const uint8_t *da
 			parser->state = KFSW_KISS_LINK;
 			break;
 		case KFSW_KISS_DROP:
-			if (byte == KFSW_KISS_FESC) {
-				parser->state = KFSW_KISS_DROP_ESC;
-			} else if (byte == KFSW_KISS_FEND) {
+			if (byte == KFSW_KISS_FEND) {
 				parser->malformed++;
 				parser->state = KFSW_KISS_CMD;
 			}
-			break;
-		case KFSW_KISS_DROP_ESC:
-			parser->state = KFSW_KISS_DROP;
 			break;
 		default:
 			parser->state = KFSW_KISS_HUNT;

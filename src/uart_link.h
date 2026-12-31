@@ -50,11 +50,9 @@ enum kfsw_uart_kiss_state {
 	KFSW_KISS_HUNT = 0,
 	KFSW_KISS_CMD,
 	KFSW_KISS_CSP,
-	KFSW_KISS_CSP_ESC,
 	KFSW_KISS_LINK,
 	KFSW_KISS_LINK_ESC,
 	KFSW_KISS_DROP,
-	KFSW_KISS_DROP_ESC,
 };
 
 struct kfsw_uart_kiss_parser {
