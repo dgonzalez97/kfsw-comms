@@ -10,6 +10,8 @@
 
 /* Limit PL011 software callbacks to one FIFO service each. */
 #define TX_RETRY_MS 1
+/* Bound the driver's loop while interrupts are masked, even with a deep FIFO. */
+#define TX_FIFO_CHUNK_SIZE 32U
 
 #define KISS_FEND 0xc0U
 #define KISS_FESC 0xdbU
@@ -131,11 +133,12 @@ static void transmit_irq(struct kfsw_uart_irq *transport)
 		int ready = uart_irq_tx_ready(transport->device);
 
 		if (ready > 0) {
-			int sent =
-				uart_fifo_fill(transport->device, &frame->data[transport->offset],
-					       (int)(frame->length - transport->offset));
+			size_t remaining = frame->length - transport->offset;
+			int requested = (int)MIN(remaining, TX_FIFO_CHUNK_SIZE);
+			int sent = uart_fifo_fill(transport->device,
+						  &frame->data[transport->offset], requested);
 
-			if (sent <= 0 || (size_t)sent > frame->length - transport->offset) {
+			if (sent <= 0 || sent > requested) {
 				fail_tx(transport, sent < 0 ? sent : -EIO);
 			} else {
 				transport->offset += (size_t)sent;
@@ -307,11 +310,19 @@ int kfsw_uart_irq_send(csp_iface_t *iface, uint16_t via, csp_packet_t *packet, i
 		/* Only the callback may confirm idle. PL011 can call it synchronously. */
 		uart_irq_tx_enable(transport->device);
 	}
+	/* encoder_lock serializes all producers. A completion advances head and
+	 * decrements count together, keeping the free tail fixed even on wrap.
+	 * The ISR cannot consume this frame until count increases. A fault
+	 * discards the queue and prevents publication below.
+	 */
 	key = k_spin_lock(&transport->lock);
 	bool available = !transport->faulted && transport->count < ARRAY_SIZE(transport->frames);
+	size_t tail = (transport->head + transport->count) % ARRAY_SIZE(transport->frames);
 	k_spin_unlock(&transport->lock, key);
 	if (available) {
-		result = encode_frame(&transport->staging, packet);
+		struct kfsw_uart_frame *frame = &transport->frames[tail];
+
+		result = encode_frame(frame, packet);
 		if (result == CSP_ERR_NONE) {
 			key = k_spin_lock(&transport->lock);
 			bool took_owner = false;
@@ -333,12 +344,8 @@ int kfsw_uart_irq_send(csp_iface_t *iface, uint16_t via, csp_packet_t *packet, i
 				}
 				result = CSP_ERR_TX;
 			} else {
-				size_t tail = (transport->head + transport->count) %
-					      ARRAY_SIZE(transport->frames);
-
-				transport->staging.deadline = (int64_t)kfsw_time_monotonic_ms() +
-							      CONFIG_KFSW_CSP_UART_TX_DEADLINE_MS;
-				transport->frames[tail] = transport->staging;
+				frame->deadline = (int64_t)kfsw_time_monotonic_ms() +
+						  CONFIG_KFSW_CSP_UART_TX_DEADLINE_MS;
 				if (transport->count++ == 0U) {
 					start_tx = true;
 					k_timer_start(&transport->deadline_timer,

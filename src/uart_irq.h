@@ -23,7 +23,6 @@ struct kfsw_uart_irq {
 	struct k_sem slot_free;
 	struct k_timer deadline_timer;
 	struct k_work rx_work;
-	struct kfsw_uart_frame staging;
 	struct kfsw_uart_frame frames[CONFIG_KFSW_CSP_UART_TX_QUEUE_DEPTH];
 	uint8_t rx_data[CONFIG_KFSW_CSP_UART_RX_BATCH_SIZE];
 	size_t head;
