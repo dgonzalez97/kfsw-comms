@@ -34,6 +34,8 @@
 #include <kfsw/platform/time.h>
 #include <kfsw/platform/wallclock.h>
 #include <kfsw/comms/csp.h>
+#include "csp_internal.h"
+#include "route_name.h"
 #if CONFIG_KFSW_CSP_CAN
 #include <kfsw/comms/can.h>
 #endif
@@ -103,17 +105,21 @@ static bool initialized;
 static bool stack_initialized;
 static bool router_running;
 static kfsw_csp_clock_authorizer_t clock_authorizer;
-static K_MUTEX_DEFINE(lifecycle_lock);
+K_MUTEX_DEFINE(kfsw_csp_lifecycle_lock);
 
 /* Revision reported by csp ident until the composition sets it. */
 static const char *revision = CONFIG_KFSW_CSP_REVISION;
 
 void kfsw_csp_set_revision(const char *value)
 {
-	if (initialized || (value == NULL) || (value[0] == '\0')) {
+	if ((value == NULL) || (value[0] == '\0')) {
 		return;
 	}
-	revision = value;
+	k_mutex_lock(&kfsw_csp_lifecycle_lock, K_FOREVER);
+	if (!initialized) {
+		revision = value;
+	}
+	k_mutex_unlock(&kfsw_csp_lifecycle_lock);
 }
 
 /* Loopback handles traffic to this node's address before the route table. */
@@ -123,7 +129,7 @@ static void configure_loopback_address(void)
 }
 
 /* Parse an unsigned decimal with no sign and no overflow; advance *cursor. */
-static bool parse_number(const char **cursor, unsigned int limit, unsigned int *value)
+static bool parse_number(const char **cursor, unsigned int limit)
 {
 	const char *p = *cursor;
 	unsigned int result = 0U;
@@ -143,14 +149,7 @@ static bool parse_number(const char **cursor, unsigned int limit, unsigned int *
 		p++;
 	}
 	*cursor = p;
-	*value = result;
 	return true;
-}
-
-static bool name_char(char c)
-{
-	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-	       c == '_';
 }
 
 /*
@@ -161,8 +160,8 @@ static bool name_char(char c)
  */
 int kfsw_csp_route_table_syntax_check(const char *table, size_t *entry_count)
 {
-	const unsigned int max_node = csp_id_get_max_nodeid();
-	const unsigned int host_bits = csp_id_get_host_bits();
+	/* Restored parameters may be checked before libcsp initialization. */
+	const unsigned int max_node = KFSW_CSP_BROADCAST_ADDRESS;
 	const char *p = table;
 	size_t entries = 0U;
 
@@ -173,31 +172,27 @@ int kfsw_csp_route_table_syntax_check(const char *table, size_t *entry_count)
 		return CSP_ERR_INVAL;
 	}
 	for (;;) {
-		unsigned int number;
-		size_t name_length = 0U;
-
-		if (!parse_number(&p, max_node, &number)) {
+		if (!parse_number(&p, max_node)) {
 			return CSP_ERR_INVAL;
 		}
 		if (*p == '/') {
 			p++;
-			if (!parse_number(&p, host_bits, &number)) {
+			if (!parse_number(&p, KFSW_CSP_HOST_BITS)) {
 				return CSP_ERR_INVAL;
 			}
 		}
 		if (*p++ != ' ') {
 			return CSP_ERR_INVAL;
 		}
-		while (name_char(*p)) {
-			p++;
-			name_length++;
-		}
-		if (name_length == 0U || name_length >= CSP_IFLIST_NAME_MAX) {
+		const size_t name_length = route_name_length(p);
+
+		if (name_length == 0U) {
 			return CSP_ERR_INVAL;
 		}
+		p += name_length;
 		if (*p == ' ') {
 			p++;
-			if (!parse_number(&p, max_node, &number)) {
+			if (!parse_number(&p, max_node)) {
 				return CSP_ERR_INVAL;
 			}
 		}
@@ -209,6 +204,7 @@ int kfsw_csp_route_table_syntax_check(const char *table, size_t *entry_count)
 			return CSP_ERR_INVAL;
 		}
 	}
+	/* The pinned CIDR table clamps its insertion index and loses the last slot. */
 	if (entries >= CONFIG_CSP_RTABLE_SIZE) {
 		return CSP_ERR_NOMEM;
 	}
@@ -220,33 +216,20 @@ int kfsw_csp_route_table_syntax_check(const char *table, size_t *entry_count)
 
 static int check_route_table(const char *route_table, size_t *entry_count)
 {
-	int entries;
-
-	if (route_table == NULL || strnlen(route_table, KFSW_CSP_ROUTE_TABLE_MAX_LENGTH + 1U) >
-					   KFSW_CSP_ROUTE_TABLE_MAX_LENGTH) {
-		return CSP_ERR_INVAL;
-	}
-
 	size_t strict_entries;
 	int strict = kfsw_csp_route_table_syntax_check(route_table, &strict_entries);
 
 	if (strict != CSP_ERR_NONE) {
 		return strict;
 	}
-	entries = csp_rtable_check(route_table);
+	int entries = csp_rtable_check(route_table);
+
 	if (entries < 0) {
 		return entries;
 	}
 	/* Both parsers must agree on what the text holds. */
 	if ((size_t)entries != strict_entries) {
 		return CSP_ERR_INVAL;
-	}
-	/*
-	 * The pinned CIDR table clamps its insertion index, so a table that uses every
-	 * slot would lose its last route in csp_rtable_load().
-	 */
-	if (entries >= CONFIG_CSP_RTABLE_SIZE) {
-		return CSP_ERR_NOMEM;
 	}
 
 	if (entry_count != NULL) {
@@ -261,8 +244,8 @@ static int load_route_table(const char *route_table)
 	size_t expected_entries;
 	int result = check_route_table(route_table, &expected_entries);
 
-	if (result != CSP_ERR_NONE || expected_entries == 0U) {
-		return result != CSP_ERR_NONE ? result : CSP_ERR_INVAL;
+	if (result != CSP_ERR_NONE) {
+		return result;
 	}
 
 	csp_rtable_clear();
@@ -282,7 +265,7 @@ int kfsw_csp_route_table_apply(const char *route_table)
 	if (route_table == NULL) {
 		return CSP_ERR_INVAL;
 	}
-	k_mutex_lock(&lifecycle_lock, K_FOREVER);
+	k_mutex_lock(&kfsw_csp_lifecycle_lock, K_FOREVER);
 	/* libcsp readers keep pointers into the live CIDR table. */
 	if (router_running) {
 		result = CSP_ERR_NOTSUP;
@@ -291,7 +274,7 @@ int kfsw_csp_route_table_apply(const char *route_table)
 	} else {
 		result = load_route_table(route_table);
 	}
-	k_mutex_unlock(&lifecycle_lock);
+	k_mutex_unlock(&kfsw_csp_lifecycle_lock);
 	return result;
 }
 
@@ -318,6 +301,9 @@ static void kfsw_csp_router(void *arg1, void *arg2, void *arg3)
 	}
 }
 
+BUILD_ASSERT(CONFIG_KFSW_CSP_ROUTER_PRIORITY >= K_HIGHEST_APPLICATION_THREAD_PRIO &&
+		     CONFIG_KFSW_CSP_ROUTER_PRIORITY <= K_LOWEST_APPLICATION_THREAD_PRIO,
+	     "KFSW_CSP_ROUTER_PRIORITY must be an application priority");
 K_THREAD_DEFINE(kfsw_csp_router_thread, CONFIG_KFSW_CSP_ROUTER_STACK_SIZE, kfsw_csp_router, NULL,
 		NULL, NULL, CONFIG_KFSW_CSP_ROUTER_PRIORITY, 0, SYS_FOREVER_MS);
 
@@ -343,6 +329,30 @@ static void ping_service(csp_packet_t *packet)
 	csp_service_handler(packet);
 }
 
+/* CMP sends unsigned seconds. The public K-FSW clock uses signed seconds. */
+static bool clock_time_fits(uint32_t seconds, uint32_t nanoseconds)
+{
+	return seconds <= INT32_MAX && nanoseconds < NSEC_PER_SEC;
+}
+
+static bool clock_request_allowed(const csp_packet_t *packet)
+{
+	if (packet->length < sizeof(struct csp_cmp_clock_msg)) {
+		return false;
+	}
+	const struct csp_cmp_clock_msg *message = (const struct csp_cmp_clock_msg *)packet->data;
+	const uint32_t seconds = be32toh(message->clock.tv_sec);
+
+	if (message->type != CSP_CMP_REQUEST ||
+	    !clock_time_fits(seconds, be32toh(message->clock.tv_nsec))) {
+		return false;
+	}
+	/* Zero seconds means a read. Only a write needs authorization. */
+	return seconds == 0U || (clock_authorizer != NULL &&
+				 clock_authorizer(packet->id.src, kfsw_csp_packet_ingress(packet),
+						  (packet->id.flags & CSP_FHMAC) != 0U));
+}
+
 static void cmp_service(csp_packet_t *packet)
 {
 	if (packet->length < sizeof(struct csp_cmp_header)) {
@@ -355,26 +365,14 @@ static void cmp_service(csp_packet_t *packet)
 		csp_buffer_free(packet);
 		return;
 	}
-	if (header->code == CSP_CMP_CLOCK) {
-		if (packet->length < sizeof(struct csp_cmp_clock_msg)) {
-			csp_buffer_free(packet);
-			return;
-		}
-		const struct csp_cmp_clock_msg *message =
-			(const struct csp_cmp_clock_msg *)packet->data;
-
-		if (be32toh(message->clock.tv_sec) != 0U &&
-		    (header->type != CSP_CMP_REQUEST || clock_authorizer == NULL ||
-		     !clock_authorizer(packet->id.src, kfsw_csp_packet_ingress(packet),
-				       (packet->id.flags & CSP_FHMAC) != 0U))) {
-			csp_buffer_free(packet);
-			return;
-		}
+	if (header->code == CSP_CMP_CLOCK && !clock_request_allowed(packet)) {
+		csp_buffer_free(packet);
+		return;
 	}
 	csp_service_handler(packet);
 }
 
-int kfsw_csp_init(void)
+static int initialize(void)
 {
 	int result;
 
@@ -451,23 +449,29 @@ int kfsw_csp_init(void)
 	return CSP_ERR_NONE;
 }
 
+int kfsw_csp_init(void)
+{
+	int result;
+
+	k_mutex_lock(&kfsw_csp_lifecycle_lock, K_FOREVER);
+	result = initialize();
+	k_mutex_unlock(&kfsw_csp_lifecycle_lock);
+	return result;
+}
+
 int kfsw_csp_start(void)
 {
-	k_mutex_lock(&lifecycle_lock, K_FOREVER);
+	int result = CSP_ERR_NONE;
+
+	k_mutex_lock(&kfsw_csp_lifecycle_lock, K_FOREVER);
 	if (!initialized) {
-		k_mutex_unlock(&lifecycle_lock);
-		return CSP_ERR_INVAL;
+		result = CSP_ERR_INVAL;
+	} else if (!router_running) {
+		router_running = true;
+		k_thread_start(kfsw_csp_router_thread);
 	}
-
-	if (router_running) {
-		k_mutex_unlock(&lifecycle_lock);
-		return CSP_ERR_NONE;
-	}
-
-	router_running = true;
-	k_thread_start(kfsw_csp_router_thread);
-	k_mutex_unlock(&lifecycle_lock);
-	return CSP_ERR_NONE;
+	k_mutex_unlock(&kfsw_csp_lifecycle_lock);
+	return result;
 }
 
 int kfsw_csp_get_info(struct kfsw_csp_info *info)
@@ -476,6 +480,7 @@ int kfsw_csp_get_info(struct kfsw_csp_info *info)
 		return -EINVAL;
 	}
 
+	k_mutex_lock(&kfsw_csp_lifecycle_lock, K_FOREVER);
 	info->address = CONFIG_KFSW_CSP_ADDRESS;
 	info->hostname = CONFIG_KFSW_CSP_HOSTNAME;
 	info->model = CONFIG_KFSW_CSP_MODEL;
@@ -485,6 +490,7 @@ int kfsw_csp_get_info(struct kfsw_csp_info *info)
 	info->free_buffers = initialized ? csp_buffer_remaining() : 0;
 	info->libcsp = KFSW_LIBCSP_REVISION;
 	info->protocol = csp_conf.version;
+	k_mutex_unlock(&kfsw_csp_lifecycle_lock);
 	return 0;
 }
 
@@ -516,45 +522,56 @@ void kfsw_csp_visit_interfaces(kfsw_csp_interface_visitor_t visitor, void *conte
 	}
 }
 
-struct route_visitor_context {
-	kfsw_csp_route_visitor_t visitor;
-	void *context;
-	bool keep_visiting;
+/* The shortest entry is "0 A" followed by a comma or the string terminator.
+ * Bound each caller's stack even when libcsp has a larger table.
+ */
+#define MAX_STATIC_ROUTES MIN(CONFIG_CSP_RTABLE_SIZE, (KFSW_CSP_ROUTE_TABLE_MAX_LENGTH + 1U) / 4U)
+
+struct route_snapshot {
+	struct kfsw_csp_route_info entries[MAX_STATIC_ROUTES];
+	size_t count;
 };
 
-static bool visit_route(void *context, csp_route_t *route)
+static bool copy_route(void *context, csp_route_t *route)
 {
-	struct route_visitor_context *visitor_context = context;
+	struct route_snapshot *snapshot = context;
 
-	if (!visitor_context->keep_visiting) {
+	if (snapshot->count == ARRAY_SIZE(snapshot->entries)) {
 		return false;
 	}
 
-	const struct kfsw_csp_route_info info = {
+	/* Interface names live with the registered interfaces across route changes. */
+	snapshot->entries[snapshot->count++] = (struct kfsw_csp_route_info){
 		.address = route->address,
 		.prefix_length = route->netmask,
 		.interface_name = route->iface->name,
 		.via = route->via,
 		.has_via = route->via != CSP_NO_VIA_ADDRESS,
 	};
-
-	visitor_context->keep_visiting = visitor_context->visitor(&info, visitor_context->context);
-	return visitor_context->keep_visiting;
+	return true;
 }
 
 void kfsw_csp_visit_routes(kfsw_csp_route_visitor_t visitor, void *context)
 {
-	struct route_visitor_context visitor_context = {
-		.visitor = visitor,
-		.context = context,
-		.keep_visiting = true,
-	};
+	struct route_snapshot snapshot;
 
-	if (!initialized || visitor == NULL) {
+	if (visitor == NULL) {
 		return;
 	}
 
-	csp_rtable_iterate(visit_route, &visitor_context);
+	snapshot.count = 0U;
+	k_mutex_lock(&kfsw_csp_lifecycle_lock, K_FOREVER);
+	if (initialized) {
+		csp_rtable_iterate(copy_route, &snapshot);
+	}
+	k_mutex_unlock(&kfsw_csp_lifecycle_lock);
+
+	/* A visitor may block or replace the table and visit it again. */
+	for (size_t i = 0U; i < snapshot.count; i++) {
+		if (!visitor(&snapshot.entries[i], context)) {
+			break;
+		}
+	}
 }
 
 int kfsw_csp_route_lookup(uint16_t address, struct kfsw_csp_route_info *info)
@@ -567,7 +584,7 @@ int kfsw_csp_route_lookup(uint16_t address, struct kfsw_csp_route_info *info)
 	if (info == NULL || address > KFSW_CSP_BROADCAST_ADDRESS) {
 		return -EINVAL;
 	}
-	k_mutex_lock(&lifecycle_lock, K_FOREVER);
+	k_mutex_lock(&kfsw_csp_lifecycle_lock, K_FOREVER);
 	if (!initialized) {
 		result = -ENETDOWN;
 		goto out;
@@ -600,9 +617,14 @@ int kfsw_csp_route_lookup(uint16_t address, struct kfsw_csp_route_info *info)
 	} else if (default_interface) {
 		info->address = 0U;
 		info->prefix_length = 0U;
+		info->multiple_interfaces = csp_iflist_get_by_isdfl(interface) != NULL;
+	} else if (route != NULL) {
+		info->multiple_interfaces = csp_rtable_search_backward(route) != NULL;
+	} else {
+		info->multiple_interfaces = csp_iflist_get_by_subnet(address, interface) != NULL;
 	}
 out:
-	k_mutex_unlock(&lifecycle_lock);
+	k_mutex_unlock(&kfsw_csp_lifecycle_lock);
 	return result;
 }
 
@@ -753,16 +775,28 @@ void csp_clock_get_time(csp_timestamp_t *time)
 		return;
 	}
 	time->tv_nsec = 0U;
-	/* An unset clock reads as zero. */
-	time->tv_sec = (kfsw_wallclock_get(&seconds) == 0) ? (uint32_t)seconds : 0U;
+	/* Never truncate a wider RTC reading to a different date on the wire. */
+	time->tv_sec = kfsw_wallclock_get(&seconds) == 0 && seconds >= 0 && seconds <= UINT32_MAX
+			       ? (uint32_t)seconds
+			       : 0U;
 }
 
 int csp_clock_set_time(const csp_timestamp_t *time)
 {
-	if (time == NULL) {
+	if (time == NULL || time->tv_nsec >= NSEC_PER_SEC) {
 		return CSP_ERR_INVAL;
 	}
-	return (kfsw_wallclock_set((int64_t)time->tv_sec) == 0) ? CSP_ERR_NONE : CSP_ERR_INVAL;
+	switch (kfsw_wallclock_set(time->tv_sec)) {
+	case 0:
+		return CSP_ERR_NONE;
+	case -ENOTSUP:
+		return CSP_ERR_NOTSUP;
+	case -EINVAL:
+	case -ERANGE:
+		return CSP_ERR_INVAL;
+	default:
+		return CSP_ERR_DRIVER;
+	}
 }
 #endif /* CONFIG_KFSW_CSP_CLOCK_RTC */
 
@@ -773,28 +807,41 @@ void kfsw_csp_clock_get(struct kfsw_csp_clock *clock)
 	if (clock == NULL) {
 		return;
 	}
-	/* Same hook as libcsp, so the shell and remote callers see the same time. */
 	csp_clock_get_time(&now);
+	if (!clock_time_fits(now.tv_sec, now.tv_nsec)) {
+		*clock = (struct kfsw_csp_clock){0};
+		return;
+	}
 	clock->seconds = (int32_t)now.tv_sec;
 	clock->nanoseconds = now.tv_nsec;
 }
 
 bool kfsw_csp_clock_is_set(const struct kfsw_csp_clock *clock)
 {
-	return (clock != NULL) && (clock->seconds >= CONFIG_KFSW_CSP_CLOCK_FLOOR);
+	return clock != NULL && clock->seconds > 0 &&
+	       clock->seconds >= CONFIG_KFSW_CSP_CLOCK_FLOOR && clock->nanoseconds < NSEC_PER_SEC;
 }
 
 int kfsw_csp_clock_set(const struct kfsw_csp_clock *clock)
 {
 	csp_timestamp_t value;
 
-	if (clock == NULL) {
+	if (clock == NULL || clock->seconds < 0 || clock->nanoseconds >= NSEC_PER_SEC) {
 		return -EINVAL;
 	}
 	value.tv_sec = (uint32_t)clock->seconds;
 	value.tv_nsec = clock->nanoseconds;
 
-	return (csp_clock_set_time(&value) == CSP_ERR_NONE) ? 0 : -ENOTSUP;
+	switch (csp_clock_set_time(&value)) {
+	case CSP_ERR_NONE:
+		return 0;
+	case CSP_ERR_INVAL:
+		return -EINVAL;
+	case CSP_ERR_NOTSUP:
+		return -ENOTSUP;
+	default:
+		return -EIO;
+	}
 }
 
 static int clock_transaction(uint16_t node, uint32_t timeout_ms, struct kfsw_csp_clock *clock,
@@ -807,7 +854,7 @@ static int clock_transaction(uint16_t node, uint32_t timeout_ms, struct kfsw_csp
 	if ((clock == NULL) || (node == 0U) || (node >= KFSW_CSP_BROADCAST_ADDRESS)) {
 		return -EINVAL;
 	}
-	if (!initialized) {
+	if (!initialized || !router_running) {
 		return -ENETDOWN;
 	}
 
@@ -822,8 +869,15 @@ static int clock_transaction(uint16_t node, uint32_t timeout_ms, struct kfsw_csp
 		return -ETIMEDOUT;
 	}
 
-	clock->seconds = (int32_t)be32toh(message.clock.tv_sec);
-	clock->nanoseconds = be32toh(message.clock.tv_nsec);
+	const uint32_t seconds = be32toh(message.clock.tv_sec);
+	const uint32_t nanoseconds = be32toh(message.clock.tv_nsec);
+
+	if (message.type != CSP_CMP_REPLY || message.code != CSP_CMP_CLOCK ||
+	    !clock_time_fits(seconds, nanoseconds)) {
+		return -EBADMSG;
+	}
+	clock->seconds = (int32_t)seconds;
+	clock->nanoseconds = nanoseconds;
 	return 0;
 }
 
@@ -839,15 +893,6 @@ int kfsw_csp_clock_write(uint16_t node, uint32_t timeout_ms, struct kfsw_csp_clo
 		return -EINVAL;
 	}
 	return clock_transaction(node, timeout_ms, clock, true);
-}
-
-static void copy_identity_field(char *destination, size_t destination_size, const char *source,
-				size_t source_size)
-{
-	size_t length = MIN(destination_size - 1U, source_size);
-
-	memcpy(destination, source, length);
-	destination[length] = '\0';
 }
 
 int kfsw_csp_interface_stats_read(uint16_t node, const char *name, uint32_t timeout_ms,
@@ -897,7 +942,7 @@ int kfsw_csp_interface_stats_read(uint16_t node, const char *name, uint32_t time
 int kfsw_csp_identify(uint16_t node, uint32_t timeout_ms, struct kfsw_csp_identity *identity)
 {
 	const unsigned int host_bits = csp_id_get_host_bits();
-	struct csp_cmp_message message = {0};
+	struct csp_cmp_ident_msg message = {0};
 	int result;
 
 	BUILD_ASSERT(KFSW_CSP_IDENTITY_HOSTNAME_SIZE > CSP_HOSTNAME_LEN);
@@ -917,16 +962,16 @@ int kfsw_csp_identify(uint16_t node, uint32_t timeout_ms, struct kfsw_csp_identi
 		return CSP_ERR_TIMEDOUT;
 	}
 
-	copy_identity_field(identity->hostname, sizeof(identity->hostname), message.ident.hostname,
-			    CSP_HOSTNAME_LEN);
-	copy_identity_field(identity->model, sizeof(identity->model), message.ident.model,
-			    CSP_MODEL_LEN);
-	copy_identity_field(identity->revision, sizeof(identity->revision), message.ident.revision,
-			    CSP_CMP_IDENT_REV_LEN);
-	copy_identity_field(identity->date, sizeof(identity->date), message.ident.date,
-			    CSP_CMP_IDENT_DATE_LEN);
-	copy_identity_field(identity->time, sizeof(identity->time), message.ident.time,
-			    CSP_CMP_IDENT_TIME_LEN);
+	if (message.type != CSP_CMP_REPLY || message.code != CSP_CMP_IDENT) {
+		return CSP_ERR_INVAL;
+	}
+
+	/* Each zeroed destination has room for a terminator after the full wire field. */
+	memcpy(identity->hostname, message.hostname, sizeof(message.hostname));
+	memcpy(identity->model, message.model, sizeof(message.model));
+	memcpy(identity->revision, message.revision, sizeof(message.revision));
+	memcpy(identity->date, message.date, sizeof(message.date));
+	memcpy(identity->time, message.time, sizeof(message.time));
 
 	return CSP_ERR_NONE;
 }

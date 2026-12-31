@@ -17,6 +17,7 @@
 #include <kfsw/comms/uart.h>
 #include <kfsw/platform/time.h>
 
+#include "route_name.h"
 #include "uart_internal.h"
 #include "uart_link.h"
 #if CONFIG_KFSW_CSP_UART_IRQ_TRANSPORT
@@ -162,34 +163,13 @@ static struct kfsw_uart_context uart_contexts[ARRAY_SIZE(uart_configs)];
 static bool opened;
 static int open_result;
 
-static bool route_safe_name(const char *name)
-{
-	size_t length = strnlen(name, CSP_IFLIST_NAME_MAX + 1U);
-
-	if (length == 0U || length >= CSP_IFLIST_NAME_MAX) {
-		return false;
-	}
-
-	for (size_t i = 0U; i < length; ++i) {
-		const char character = name[i];
-
-		if (!((character >= 'A' && character <= 'Z') ||
-		      (character >= 'a' && character <= 'z') ||
-		      (character >= '0' && character <= '9') || character == '_' ||
-		      character == '-')) {
-			return false;
-		}
-	}
-
-	return true;
-}
-
 static int preflight(void)
 {
 	for (size_t i = 0U; i < ARRAY_SIZE(uart_configs); ++i) {
 		const struct kfsw_uart_config *config = &uart_configs[i];
+		const size_t length = route_name_length(config->interface_name);
 
-		if (!route_safe_name(config->interface_name) ||
+		if (length == 0U || config->interface_name[length] != '\0' ||
 		    config->address > csp_id_get_max_nodeid() ||
 		    config->prefix_length > csp_id_get_host_bits() ||
 		    !device_is_ready(config->device) ||
@@ -607,9 +587,8 @@ static void try_clear_quarantine(struct kfsw_uart_context *context)
 	    atomic_get(&context->tx_owner) != KFSW_UART_TX_QUARANTINE) {
 		return;
 	}
-	if (uart_irq_tx_complete(context->config->device) == 1) {
-		(void)atomic_cas(&context->tx_owner, KFSW_UART_TX_QUARANTINE, KFSW_UART_TX_FREE);
-	}
+	/* Request one idle check. A synchronous callback may take link_lock. */
+	uart_irq_tx_enable(context->config->device);
 }
 
 static void arm_link_tx(struct kfsw_uart_context *context)
@@ -643,14 +622,17 @@ static bool kfsw_uart_link_service(void *user)
 	int error = 0;
 	bool complete = false;
 
+	key = k_spin_lock(&context->link_lock);
 	if (atomic_get(&context->tx_owner) != KFSW_UART_TX_LINK) {
+		k_spin_unlock(&context->link_lock, key);
 		return false;
 	}
-	key = k_spin_lock(&context->link_lock);
 	now = (int64_t)kfsw_time_monotonic_ms();
 	context->software_tx_callback |= !k_is_in_isr();
 	was_finished = context->engine.finished;
 	if (!context->wire_active) {
+		/* A late TX enable during the reply wait must stop the PL011 callback loop. */
+		uart_irq_tx_disable(device);
 		k_spin_unlock(&context->link_lock, key);
 		return true;
 	}
@@ -671,7 +653,11 @@ static bool kfsw_uart_link_service(void *user)
 								     : (int)remain;
 			int sent = uart_fifo_fill(device, &context->wire[context->wire_off], chunk);
 
-			if (sent > 0) {
+			if (sent < 0 || sent > chunk) {
+				uart_irq_tx_disable(device);
+				context->wire_active = false;
+				error = sent < 0 ? sent : -EIO;
+			} else if (sent > 0) {
 				context->wire_off += (size_t)sent;
 			} else {
 				uart_irq_tx_disable(device);
@@ -763,6 +749,7 @@ static void link_respond(struct k_work *work)
 		CONTAINER_OF(k_work_delayable_from_work(work), struct kfsw_uart_context, link_work);
 	k_spinlock_key_t key;
 
+	try_clear_quarantine(context);
 	key = k_spin_lock(&context->link_lock);
 	kfsw_uart_link_engine_tick(&context->engine, (int64_t)kfsw_time_monotonic_ms());
 	if (context->engine.phase != KFSW_UART_LINK_PHASE_RESP_ARM ||
@@ -770,7 +757,6 @@ static void link_respond(struct k_work *work)
 		k_spin_unlock(&context->link_lock, key);
 		return;
 	}
-	try_clear_quarantine(context);
 	if (!atomic_cas(&context->tx_owner, KFSW_UART_TX_FREE, KFSW_UART_TX_LINK)) {
 		k_spin_unlock(&context->link_lock, key);
 		k_work_reschedule(&context->link_work, K_MSEC(1));
@@ -804,6 +790,15 @@ static void kfsw_uart_link_prepare(struct kfsw_uart_context *context)
 	k_timer_init(&context->link_retry, link_retry, NULL);
 	k_work_init_delayable(&context->link_work, link_respond);
 #endif
+}
+
+static void finish_initiator(struct kfsw_uart_context *context)
+{
+	if (kfsw_uart_link_initiator_open(&context->engine)) {
+		kfsw_uart_link_engine_tick(&context->engine, context->engine.deadline_ms);
+		context->timer_live = false;
+		release_link_owner(context);
+	}
 }
 
 #if KFSW_UART_DISCRIMINATOR
@@ -852,6 +847,12 @@ static void kfsw_uart_ingest(struct kfsw_uart_context *context, const uint8_t *d
 	bool kick;
 	k_spinlock_key_t key = k_spin_lock(&context->link_lock);
 
+	/* Late input belongs to the cumulative counters, not the expired probe. */
+	if (kfsw_uart_link_initiator_open(&context->engine) &&
+	    (int64_t)kfsw_time_monotonic_ms() >= context->engine.deadline_ms) {
+		finish_initiator(context);
+		k_sem_give(&context->link_done);
+	}
 	kfsw_uart_link_note_hw(&context->engine, hw_error);
 	context->engine.raw_rx += length;
 	k_spin_unlock(&context->link_lock, key);
@@ -926,8 +927,15 @@ static void polling_uart_irq(const struct device *dev, void *user_data)
 	owner = atomic_get(&context->tx_owner);
 	if (owner == KFSW_UART_TX_LINK) {
 		kfsw_uart_link_service(context);
-	} else if (owner == KFSW_UART_TX_QUARANTINE) {
+	} else {
+		/* A late callback can arrive after another callback has freed TX. */
+		bool idle = owner == KFSW_UART_TX_QUARANTINE && uart_irq_tx_complete(dev) == 1;
+
 		uart_irq_tx_disable(dev);
+		if (idle) {
+			(void)atomic_cas(&context->tx_owner, KFSW_UART_TX_QUARANTINE,
+					 KFSW_UART_TX_FREE);
+		}
 	}
 }
 #endif
@@ -969,16 +977,6 @@ static void load_wire(struct kfsw_uart_context *context)
 		context->base_rx_errors = context->interface->rx_error;
 		context->base_dropped = context->interface->drop;
 		context->base_frame = context->interface->frame;
-	}
-}
-
-static void finish_initiator(struct kfsw_uart_context *context)
-{
-	if (context->engine.phase == KFSW_UART_LINK_PHASE_INIT_TX ||
-	    context->engine.phase == KFSW_UART_LINK_PHASE_INIT_WAIT) {
-		kfsw_uart_link_engine_tick(&context->engine, context->engine.deadline_ms);
-		context->timer_live = false;
-		release_link_owner(context);
 	}
 }
 
@@ -1064,11 +1062,14 @@ int kfsw_uart_test_link(const char *interface_name, struct kfsw_uart_test_result
 	atomic_clear(&context->transport.link_hw);
 #endif
 	context->caller_active = true;
+	/* A peer can acquire the engine as soon as the reply arrives. */
+	const int64_t deadline = context->engine.deadline_ms;
+
 	load_wire(context);
 	k_spin_unlock(&context->link_lock, key);
 	arm_link_tx(context);
 	now = (int64_t)kfsw_time_monotonic_ms();
-	remain = context->engine.deadline_ms - now;
+	remain = deadline - now;
 	if (remain < 0) {
 		remain = 0;
 	}

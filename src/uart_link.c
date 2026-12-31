@@ -274,6 +274,10 @@ static void finish(struct kfsw_uart_link_engine *engine, int error,
 	if (engine->finished) {
 		return;
 	}
+	if (engine->phase == KFSW_UART_LINK_PHASE_INIT_TX) {
+		/* Even a valid reply cannot establish that the local wire is idle. */
+		engine->quarantine = true;
+	}
 	engine->finished = true;
 	engine->token_valid = false;
 	engine->reserved = false;
@@ -289,9 +293,6 @@ static void finish(struct kfsw_uart_link_engine *engine, int error,
 		engine->passes++;
 	} else {
 		engine->failures++;
-	}
-	if (engine->tx_sent < engine->tx_len) {
-		engine->quarantine = true;
 	}
 }
 
@@ -331,12 +332,6 @@ void kfsw_uart_link_note_hw(struct kfsw_uart_link_engine *engine, int hw_error)
 	}
 }
 
-static bool initiator_open(const struct kfsw_uart_link_engine *engine)
-{
-	return engine->phase == KFSW_UART_LINK_PHASE_INIT_TX ||
-	       engine->phase == KFSW_UART_LINK_PHASE_INIT_WAIT;
-}
-
 void kfsw_uart_link_decode(const uint8_t *body, uint32_t baud, uint8_t flags,
 			   struct kfsw_uart_link_message *message)
 {
@@ -368,6 +363,12 @@ void kfsw_uart_link_engine_message(struct kfsw_uart_link_engine *engine,
 {
 	struct kfsw_uart_link_fields fields = message->fields;
 
+	/* RX can acquire the lock before the timer callback at the deadline. */
+	if (kfsw_uart_link_initiator_open(engine) && now_ms >= engine->deadline_ms) {
+		kfsw_uart_link_engine_tick(engine, now_ms);
+		engine->drops++;
+		return;
+	}
 	if (!message->valid) {
 		engine->malformed++;
 		engine->saw_malformed = true;
@@ -378,7 +379,7 @@ void kfsw_uart_link_engine_message(struct kfsw_uart_link_engine *engine,
 		return;
 	}
 	if (fields.type == KFSW_UART_LINK_REQUEST) {
-		if (initiator_open(engine) && engine->token_valid &&
+		if (kfsw_uart_link_initiator_open(engine) && engine->token_valid &&
 		    fields.token == engine->token && pattern_is(fields.pattern, false)) {
 			finish(engine, -EBADMSG, KFSW_UART_TEST_SELF_ECHO,
 			       KFSW_UART_TEST_CAUSE_DEFINITIVE, "request returned unchanged");
@@ -420,7 +421,7 @@ void kfsw_uart_link_engine_message(struct kfsw_uart_link_engine *engine,
 		return;
 	}
 	if (fields.type == KFSW_UART_LINK_RESPONSE) {
-		if (!initiator_open(engine) || !engine->token_valid ||
+		if (!kfsw_uart_link_initiator_open(engine) || !engine->token_valid ||
 		    fields.token != engine->token) {
 			engine->drops++;
 			return;
@@ -562,10 +563,10 @@ void kfsw_uart_link_engine_tx_progress(struct kfsw_uart_link_engine *engine, siz
 		}
 		return;
 	}
-	if (!initiator_open(engine)) {
+	if (!kfsw_uart_link_initiator_open(engine)) {
 		return;
 	}
-	if (error != 0 && error != -ETIMEDOUT) {
+	if (error != 0) {
 		engine->quarantine = true;
 		finish(engine, -EIO, KFSW_UART_TEST_NONE, KFSW_UART_TEST_CAUSE_DEFINITIVE,
 		       "transmitter failure");
@@ -576,10 +577,8 @@ void kfsw_uart_link_engine_tx_progress(struct kfsw_uart_link_engine *engine, siz
 		engine->phase = KFSW_UART_LINK_PHASE_INIT_WAIT;
 		return;
 	}
-	if (now_ms >= engine->deadline_ms && engine->tx_sent < engine->tx_len) {
-		engine->quarantine = true;
-		finish(engine, -EIO, KFSW_UART_TEST_NONE, KFSW_UART_TEST_CAUSE_DEFINITIVE,
-		       "transmitter did not finish");
+	if (now_ms >= engine->deadline_ms) {
+		kfsw_uart_link_engine_tick(engine, now_ms);
 	}
 }
 
@@ -598,12 +597,12 @@ void kfsw_uart_link_engine_tick(struct kfsw_uart_link_engine *engine, int64_t no
 		}
 		return;
 	}
-	if (!initiator_open(engine) || now_ms < engine->deadline_ms) {
+	if (!kfsw_uart_link_initiator_open(engine) || now_ms < engine->deadline_ms) {
 		return;
 	}
 	engine->token_valid = false;
-	if (engine->tx_sent < engine->tx_len) {
-		engine->quarantine = true;
+	/* Only a confirmed wire idle moves the initiator from TX to WAIT. */
+	if (engine->phase == KFSW_UART_LINK_PHASE_INIT_TX) {
 		finish(engine, -EIO, KFSW_UART_TEST_NONE, KFSW_UART_TEST_CAUSE_DEFINITIVE,
 		       "transmitter did not finish");
 		return;

@@ -8,7 +8,7 @@
 #include "uart_irq.h"
 #include "uart_link.h"
 
-/* PROVISIONAL: bound PL011 software callbacks to one FIFO service per callback. */
+/* Limit PL011 software callbacks to one FIFO service each. */
 #define TX_RETRY_MS 1
 
 #define KISS_FEND 0xc0U
@@ -104,7 +104,13 @@ static void transmit_irq(struct kfsw_uart_irq *transport)
 			return;
 		}
 		if (owner == KFSW_UART_TX_QUARANTINE) {
+			int idle = uart_irq_tx_complete(transport->device);
+
 			uart_irq_tx_disable(transport->device);
+			if (idle == 1) {
+				(void)atomic_cas(transport->tx_owner, KFSW_UART_TX_QUARANTINE,
+						 KFSW_UART_TX_FREE);
+			}
 			return;
 		}
 	}
@@ -112,7 +118,7 @@ static void transmit_irq(struct kfsw_uart_irq *transport)
 	k_spinlock_key_t key = k_spin_lock(&transport->lock);
 	struct kfsw_uart_frame *frame = &transport->frames[transport->head];
 
-	/* A thread-context callback is the PL011 software kick, not a hardware IRQ. */
+	/* PL011 can invoke the callback directly from the sending thread. */
 	if (!k_is_in_isr()) {
 		transport->retry_tx = true;
 	}
@@ -147,12 +153,13 @@ static void transmit_irq(struct kfsw_uart_irq *transport)
 			k_sem_give(&transport->slot_free);
 			transport->offset = 0U;
 			if (transport->count == 0U) {
+				k_timer_stop(&transport->deadline_timer);
+				uart_irq_tx_disable(transport->device);
+				/* A link probe can enable TX as soon as the owner is free. */
 				if (transport->tx_owner != NULL) {
 					(void)atomic_cas(transport->tx_owner, KFSW_UART_TX_CSP,
 							 KFSW_UART_TX_FREE);
 				}
-				k_timer_stop(&transport->deadline_timer);
-				uart_irq_tx_disable(transport->device);
 			} else {
 				int64_t remaining = transport->frames[transport->head].deadline -
 						    (int64_t)kfsw_time_monotonic_ms();
@@ -168,19 +175,17 @@ static void transmit_irq(struct kfsw_uart_irq *transport)
 			fail_tx(transport, complete);
 		}
 	}
-	if (transport->retry_tx) {
+	if (transport->retry_tx && transport->count > 0U) {
 		/* End PL011's callback loop before waiting for FIFO space or wire idle. */
 		uart_irq_tx_disable(transport->device);
-		if (transport->count > 0U) {
-			k_ticks_t now = k_uptime_ticks();
-			k_ticks_t next = now + k_ms_to_ticks_ceil32(TX_RETRY_MS);
-			k_ticks_t expires = k_timer_expires_ticks(&transport->deadline_timer);
+		k_ticks_t now = k_uptime_ticks();
+		k_ticks_t next = now + k_ms_to_ticks_ceil32(TX_RETRY_MS);
+		k_ticks_t expires = k_timer_expires_ticks(&transport->deadline_timer);
 
-			/* RX notifications must not postpone an already pending TX retry. */
-			if (expires <= now || expires > next) {
-				k_timer_start(&transport->deadline_timer, K_TIMEOUT_ABS_TICKS(next),
-					      K_NO_WAIT);
-			}
+		/* RX notifications must not postpone an already pending TX retry. */
+		if (expires <= now || expires > next) {
+			k_timer_start(&transport->deadline_timer, K_TIMEOUT_ABS_TICKS(next),
+				      K_NO_WAIT);
 		}
 	}
 	k_spin_unlock(&transport->lock, key);
@@ -298,9 +303,9 @@ int kfsw_uart_irq_send(csp_iface_t *iface, uint16_t via, csp_packet_t *packet, i
 		return CSP_ERR_TX;
 	}
 	if (transport->tx_owner != NULL &&
-	    atomic_get(transport->tx_owner) == KFSW_UART_TX_QUARANTINE &&
-	    uart_irq_tx_complete(transport->device) == 1) {
-		(void)atomic_cas(transport->tx_owner, KFSW_UART_TX_QUARANTINE, KFSW_UART_TX_FREE);
+	    atomic_get(transport->tx_owner) == KFSW_UART_TX_QUARANTINE) {
+		/* Only the callback may confirm idle. PL011 can call it synchronously. */
+		uart_irq_tx_enable(transport->device);
 	}
 	key = k_spin_lock(&transport->lock);
 	bool available = !transport->faulted && transport->count < ARRAY_SIZE(transport->frames);

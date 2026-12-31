@@ -1,0 +1,41 @@
+menuconfig KFSW_CSP_CAN
+	bool "CSP over CAN"
+	depends on CAN
+	# libcsp's CAN driver waits on k_event.
+	select EVENTS
+	help
+	  Register a CAN controller as a CSP interface. libcsp splits packets
+	  across CAN frames. The controller comes from the kfsw,csp-can chosen
+	  node; on native_sim it can be a SocketCAN interface.
+
+if KFSW_CSP_CAN
+
+config KFSW_CSP_CAN_INTERFACE_NAME
+	string "CAN interface name"
+	default "CAN"
+	help
+	  Name libcsp knows this interface by, and what a route table entry
+	  refers to. At most nine characters, which is the pinned text parser's
+	  limit.
+
+config KFSW_CSP_CAN_BITRATE
+	int "CAN bitrate in bits per second"
+	default 500000
+	help
+	  Both ends of a CAN bus must agree on this. Only 125000, 250000,
+	  500000, 800000 and 1000000 are selectable at runtime; a build may
+	  start at any of them.
+
+config KFSW_CSP_CAN_PREFIX_LENGTH
+	int "CAN interface address prefix length"
+	default 5 if KFSW_CSP_VERSION_1
+	default 14
+	range 0 5 if KFSW_CSP_VERSION_1
+	range 0 14
+	help
+	  Prefix length over the CSP node identifier, which has 5 bits in CSP 1
+	  and 14 in CSP 2. The full width addresses one exact node.
+	  Zero disables connected-subnet matching. Use a static 0/0 CAN
+	  route to send unmatched traffic over the interface named CAN.
+
+endif # KFSW_CSP_CAN

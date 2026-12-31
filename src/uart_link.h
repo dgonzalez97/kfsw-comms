@@ -141,6 +141,12 @@ struct kfsw_uart_link_message {
 	size_t response_len;
 };
 
+static inline bool kfsw_uart_link_initiator_open(const struct kfsw_uart_link_engine *engine)
+{
+	return engine->phase == KFSW_UART_LINK_PHASE_INIT_TX ||
+	       engine->phase == KFSW_UART_LINK_PHASE_INIT_WAIT;
+}
+
 void kfsw_uart_link_decode(const uint8_t *body, uint32_t baud, uint8_t flags,
 			   struct kfsw_uart_link_message *message);
 void kfsw_uart_link_engine_message(struct kfsw_uart_link_engine *engine,

@@ -8,24 +8,23 @@ The composition pins the [K-FSW libcsp fork](https://github.com/dgonzalez97/kfsw
 at `third_party/libcsp`. Check `k-fsw/west.yml` for the revision and the fork's
 `KFSW.md` for its changes. `zephyr/module.yml` declares the Zephyr module.
 
-| Option | What it turns on |
-| --- | --- |
-| `KFSW_CSP` | The stack itself: libcsp, the static route table and the router |
-| `KFSW_CSP_KISS_UART` | KISS framing over a UART, one interface per line |
-| `KFSW_CSP_CAN` | CSP over CAN, splitting packets across frames; needs `CAN` |
-| `KFSW_CSP_ZMQ` | CSP through a ZMQ proxy; `native_sim` on Linux only |
-| `KFSW_CSP_HMAC` | A four-byte HMAC-SHA1 tag on what this node sends, verified on what arrives carrying one |
-| `KFSW_CSP_VERSION_1` / `_2` | The wire version: 4-byte header and 5-bit addresses, or 6-byte and 14-bit |
+| Option | File | Purpose |
+| --- | --- | --- |
+| `KFSW_CSP` | [Kconfig](Kconfig) | Protocol version, address, identity, routes, clock and router |
+| `KFSW_CSP_KISS_UART` | [Kconfig.uart](Kconfig.uart) | One or more serial links, interrupt settings, queues and codec |
+| `KFSW_CSP_CAN` | [Kconfig.can](Kconfig.can) | Controller name, bitrate and subnet |
+| `KFSW_CSP_ZMQ` | [Kconfig.zmq](Kconfig.zmq) | Proxy address and ports for Linux |
+| `KFSW_CSP_HMAC` | [Kconfig.hmac](Kconfig.hmac) | Outgoing tags, key file and service authentication |
 
-With `KFSW_CSP=n` the local shell, parameters, persistence and logging still
-work; remote parameters, file transfer and the other network services do not.
+Choose the same protocol version on every peer. CSP 1 uses five-bit
+addresses and CSP 2 uses fourteen. Set `KFSW_CSP=n` for local operation.
+The shell, parameters, persistence and logging can work without a router.
 
-Routes select a UART/KISS or CAN interface for each destination:
-
-```text
-  UART / KISS   a serial line, or a radio that behaves like one
-  CAN           libcsp splits packets across CAN frames
-```
+Signing and enforcement are off by default. Enable `KFSW_CSP_HMAC` with the
+same key on peers and verify signed requests before enabling
+`KFSW_CSP_HMAC_REQUIRE`. Alongside socket checks, the PARAM callback then
+drops unsigned writes and incoming cache updates without replying. Parameter
+reads and descriptor requests remain open. The tag covers the payload only.
 
 Three nodes on one link, with the router passing each packet on:
 
@@ -48,11 +47,19 @@ no board or peripheral names:
           CAN -> SocketCAN, for a USB adapter
 ```
 
-The bitrate can be 125k, 250k, 500k, 800k or 1M. Before the router starts,
-`kfsw_can_set_bitrate()` restarts an open controller at the new bitrate, or
-keeps the value for the next open. A change to an open controller while the
-router runs returns `-EBUSY` and leaves the interface and bitrate unchanged.
-Every node on the bus needs the same bitrate.
+All nodes on the bus need the same bitrate. Choose 125, 250, 500 (default),
+800 or 1000 kbit/s. `kfsw_can_set_bitrate()` takes bits per second. It keeps
+the rate for the next open or restarts the controller in place, preserving
+the interface, filters and routes. Setting the current rate is a no-op. A change
+returns `-EBUSY` while libcsp retries the initial start or the router runs.
+Router startup waits for retiming. Keep direct libcsp transmitters idle
+until routing starts.
+
+A stop error leaves the rate unchanged. A timing or start error triggers
+an attempt to restore the previous rate. The call returns the original error.
+If rollback fails, `kfsw_can_get_info()` reports `restart_required=true`,
+`started=false` and a zero bitrate. Retry a supported rate before starting
+the router or restart the node. Routes through other interfaces still work.
 
 The controller accepts every frame. libcsp filters by the CFP header, and a
 routing node has to see traffic for other nodes too.
@@ -104,15 +111,17 @@ destination[/prefix-length] interface [via], next-entry
 10 KISS_1,11 KISS_2 11
 ```
 
-An empty table loads `0/0 LOOP`, so a node built without one reaches only
-itself. Links are named by the composition, never picked by start order.
+An empty table loads `0/0 LOOP`. A connected subnet can still carry traffic.
+Use `kfsw_csp_route_lookup()` to inspect the effective route. The router
+checks local loopback and connected subnets first, then static routes, then
+default interfaces. Check `multiple_interfaces` before assuming a dedicated
+link. Confirm delivery with traffic in both directions.
 
 The prefix length counts the bits of a node ID: 14 in CSP 2, 5 in CSP 1
 (`CONFIG_KFSW_CSP_VERSION_1`). The full width is one node, `/0` is the default
 route, and no prefix means the full width, so a route without one works in both
-versions. The longest
-matching prefix wins. Two entries with the same destination and prefix are both
-used; the second one is not a fallback.
+versions. Among static routes, the longest matching prefix wins. Two
+entries with the same destination and prefix can both carry traffic.
 
 The optional last number is the link-layer next hop, and direct routes store
 `CSP_NO_VIA_ADDRESS`. KISS has no link-layer address and ignores it, but K-FSW
@@ -155,7 +164,10 @@ unknown interface from a lost request or reply.
 
 CMP memory reads, memory writes and route changes from another node are
 dropped. A CMP clock write needs the function set with
-`kfsw_csp_set_clock_authorizer()` to accept it.
+`kfsw_csp_set_clock_authorizer()` to accept it. Clock seconds must fit
+the signed 32-bit API. Nanoseconds must be less than one second.
+A mismatched reply or an unrepresentable timestamp yields `-EBADMSG` and
+leaves the caller's clock value unchanged.
 
 ## Packet buffers
 

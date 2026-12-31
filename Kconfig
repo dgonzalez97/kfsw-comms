@@ -47,49 +47,7 @@ config KFSW_CSP_ADDRESS
 	  CSP node address assigned to this K-FSW image. The highest address of
 	  the selected protocol version is broadcast and cannot be assigned.
 
-menuconfig KFSW_CSP_HMAC
-	bool "Authenticate CSP traffic with an HMAC"
-	select CSP_USE_HMAC
-	help
-	  Append a four byte HMAC-SHA1 tag to what this node sends, and verify
-	  the tag on what arrives carrying one. libcsp drops a packet whose tag
-	  does not verify, so a wrong key makes signed traffic disappear rather
-	  than be reported.
-
-	  On its own this only signs. Nothing is refused for arriving unsigned
-	  until KFSW_CSP_HMAC_REQUIRE is set, which is the step that can lock
-	  an operator out and wants a pass of evidence behind it.
-
-	  libcsp marks the HMAC per socket, so this cannot say "only what came
-	  from the radio", and it leaves out what does not go through a socket,
-	  remote parameter writes among them. For a radio link that matters,
-	  KFSW_RADIO_UHF_CRYPTO wraps the interface instead and covers
-	  everything that crosses it. This option is the cheap one, for a link
-	  with no codec behind it.
-
-if KFSW_CSP_HMAC
-
-config KFSW_CSP_HMAC_KEY_FILE
-	string "File holding the 16 byte shared key"
-	default "$(HOME)/.config/kfsw/csp-hmac.key"
-	help
-	  Read at build time and compiled into the image. It stays out of the
-	  tree for the same reason the signing key does: a secret in the work
-	  tree is one `git add -A` from being published.
-
-config KFSW_CSP_HMAC_REQUIRE
-	bool "Refuse unsigned traffic on the ports that change state"
-	help
-	  Commanding, remote execution, file transfer and firmware update stop
-	  accepting unsigned packets. Remote parameter writes are not covered,
-	  because that server has no socket of its own to set the rule on. Reads
-	  stay open: signing telemetry protects nothing and costs every query.
-
-	  A node that enforces this and whose key is wrong cannot be commanded
-	  at all. Fly the signing step first, read the counters, and set this
-	  once the traffic that matters is arriving signed.
-
-endif # KFSW_CSP_HMAC
+rsource "Kconfig.hmac"
 
 config KFSW_CSP_HOSTNAME
 	string "CSP hostname"
@@ -113,240 +71,15 @@ config KFSW_CSP_ROUTE_TABLE
 	  Optional libcsp-native route table loaded after all interfaces are
 	  registered. The format is a comma-separated list of
 	  "destination[/prefix-length] interface [via]" entries. An empty value
-	  loads "0/0 LOOP": the node reaches only itself until the composition
-	  names its links, for example "0/0 KISS". The pinned libcsp parser
-	  accepts at most 99 characters.
+	  loads "0/0 LOOP". Local and directly connected destinations take
+	  precedence over static entries. To send other traffic over a UART,
+	  use "0/0 KISS". The parser accepts at most 99 characters.
 
-menuconfig KFSW_CSP_ZMQ
-	bool "CSP over a Linux ZMQ proxy"
-	depends on BOARD_NATIVE_SIM
-	select POSIX_THREADS
-	help
-	  Linux target only: register libcsp's csp_if_zmqhub as ZMQ before
-	  loading routes. Requires the host libzmq development package and
-	  pkg-config. Off by default, including on MCU targets.
-	  Use an explicit route such as "0/0 ZMQ". Existing persistent routes
-	  and command authority use the interface name ZMQ. The native receive
-	  adapter polls at a PROVISIONAL 1 ms interval, rounded to kernel ticks.
+rsource "Kconfig.zmq"
 
-if KFSW_CSP_ZMQ
+rsource "Kconfig.uart"
 
-config KFSW_CSP_ZMQ_HOST
-	string "ZMQ proxy host"
-	default "127.0.0.1"
-	help
-	  PROVISIONAL default: loopback. Hostname or IP of zmqproxy; bracket
-	  IPv6 literals. TCP transport has no authentication or encryption.
-
-config KFSW_CSP_ZMQ_PROXY_SUB_PORT
-	int "ZMQ proxy subscribe port (node TX)"
-	range 1 65535
-	default 6000
-	help
-	  PROVISIONAL default: 6000, libcsp's zmqproxy receive port.
-
-config KFSW_CSP_ZMQ_PROXY_PUB_PORT
-	int "ZMQ proxy publish port (node RX)"
-	range 1 65535
-	default 7000
-	help
-	  PROVISIONAL default: 7000, libcsp's zmqproxy transmit port.
-
-endif # KFSW_CSP_ZMQ
-
-menuconfig KFSW_CSP_KISS_UART
-	bool "CSP KISS interface over a Zephyr UART"
-	depends on SERIAL
-	help
-	  Register libcsp's maintained KISS interface over one or more dedicated
-	  Zephyr UARTs. Existing compositions may select one UART with the
-	  kfsw,csp-uart chosen property. Multi-interface compositions use children
-	  of a kfsw,csp-kiss-uarts devicetree node; each child supplies a UART,
-	  unique interface name, and optional interface address/prefix length.
-
-config KFSW_CSP_UART_LINK_TEST
-	bool "Private KISS UART link test"
-	depends on KFSW_CSP_KISS_UART && UART_INTERRUPT_DRIVEN
-	depends on !KFSW_CSP_UART_INTERRUPT_DRIVEN || KFSW_CSP_UART_IRQ_TRANSPORT
-	default n
-	help
-	  Enable explicitly on both test endpoints. Supported with polling RX or
-	  the whole-frame IRQ transport, not the legacy interrupt RX path.
-	  Intercept KISS command 0x0E before libcsp and answer a bounded
-	  request/response on that UART. The command is a K-FSW extension for
-	  updated endpoints, not a general KISS command. A test reserves the
-	  UART transmitter for at most 1000 ms. Ordinary packets are rejected
-	  for that interval and are not queued. Disable it on a link whose far
-	  end still feeds every KISS command into libcsp.
-
-menuconfig KFSW_CSP_UART_INTERRUPT_DRIVEN
-	bool "Use interrupt-driven CSP UART receive"
-	depends on KFSW_CSP_KISS_UART && UART_INTERRUPT_DRIVEN
-	help
-	  Feed received UART bytes from Zephyr's interrupt-driven API into
-	  libcsp's maintained KISS decoder. Physical UART profiles should enable
-	  this to avoid overruns in libcsp's polling Zephyr USART backend. Native
-	  PTY profiles continue to use libcsp's USART integration directly.
-
-menuconfig KFSW_CSP_UART_IRQ_TRANSPORT
-	bool "Whole-frame interrupt TX and deferred RX (B042)"
-	depends on KFSW_CSP_UART_INTERRUPT_DRIVEN
-	default y
-	help
-	  Admit whole KISS frames without polling the transmitter in the caller.
-	  FIFO transmission and wire completion use UART callbacks. PL011 invokes
-	  callbacks synchronously in TX enable; each callback disables TX and the
-	  deadline timer retries at a PROVISIONAL 1 ms interval, rounded to ticks.
-	  STM32 keeps its hardware TC interrupt without timed TX retries.
-	  RX interrupts schedule bounded polling and KISS parsing in worker context;
-	  no FIFO reads or KISS parsing run in the RX interrupt handler. The device
-	  must support both interrupt TX and uart_poll_in. Native PTY profiles keep
-	  libcsp's polling USART backend.
-
-	  Off: interrupt RX feeds libcsp's KISS decoder directly and TX polls
-	  the transmitter in the caller (the transport before B042), with no
-	  per-link frame queue. The Pico W uses that, for RAM. The UART link
-	  test is unavailable on this transport.
-
-if KFSW_CSP_UART_IRQ_TRANSPORT
-
-config KFSW_CSP_UART_TX_QUEUE_DEPTH
-	int "UART whole-frame TX capacity per link"
-	default 4
-	range 1 16
-	help
-	  PROVISIONAL default pending owner approval: four complete encoded frames,
-	  including the active frame. When the queue is full a local sender waits
-	  up to KFSW_CSP_UART_TX_SLOT_WAIT_MS; other frames are rejected at once.
-
-config KFSW_CSP_UART_TX_SLOT_WAIT_MS
-	int "Maximum wait of a local sender for a free UART TX frame in milliseconds"
-	default 200
-	range 0 1000
-	help
-	  PROVISIONAL default pending owner approval. An answer of many packets,
-	  such as a log read, is produced faster than the UART sends it. Without
-	  a wait everything past the queue depth is lost. A full frame takes up
-	  to 46 ms at 115200 baud; raise this for slower links. The CSP router
-	  never waits, so forwarded packets and ping replies are rejected as
-	  before when the queue is full.
-
-config KFSW_CSP_UART_TX_CALLER_WAIT_MS
-	int "Maximum UART TX admission lock wait in milliseconds"
-	default 0
-	range 0 20
-	help
-	  PROVISIONAL default pending owner approval: zero milliseconds of caller
-	  blocking. Encoding is bounded by the CSP buffer size. Contending callers
-	  may wait for the encoder lock; interrupt callers are rejected. Nonzero
-	  waits are rounded to kernel ticks, with additional scheduler latency.
-	  The wait for a free frame is KFSW_CSP_UART_TX_SLOT_WAIT_MS.
-
-config KFSW_CSP_UART_TX_DEADLINE_MS
-	int "UART frame completion deadline in milliseconds"
-	default 1000
-	range 10 10000
-	help
-	  PROVISIONAL default pending owner approval: 1000 ms from admission,
-	  including queue time, until hardware reports the final stop bit sent.
-	  A deadline or FIFO error fails all queued frames and disables TX until
-	  reboot: Zephyr's portable interrupt API cannot purge a partial frame.
-
-config KFSW_CSP_UART_RX_BATCH_SIZE
-	int "UART deferred RX byte capacity per link"
-	default 256
-	range 16 1024
-	help
-	  PROVISIONAL default pending owner approval: 256 bytes per worker batch.
-	  RX interrupts stay masked while batches drain with uart_poll_in. A full
-	  batch resubmits work, allowing other system work to run. The hardware
-	  FIFO retains bytes until the worker runs; overruns count as RX errors.
-
-config KFSW_CSP_UART_RX_ISR_BUDGET_US
-	int "UART RX interrupt budget target in microseconds"
-	default 100
-	range 1 1000
-	help
-	  PROVISIONAL acceptance target pending owner approval: 100 us for RX
-	  notification, excluding simultaneous TX service. RX does constant work
-	  independent of incoming byte count. Verify the target on each board.
-
-config KFSW_CSP_UART_THROUGHPUT_TOLERANCE_PERCENT
-	int "UART throughput regression tolerance in percent"
-	default 5
-	range 0 25
-	help
-	  PROVISIONAL acceptance target pending owner approval: at most 5 percent
-	  sustained goodput regression against the prior transport at identical
-	  baud, payload, escaping and offered load. Requires board measurements.
-
-endif # KFSW_CSP_UART_IRQ_TRANSPORT
-
-menuconfig KFSW_CSP_UART_CODEC
-	bool "Packet codec on a KISS interface"
-	depends on KFSW_CSP_KISS_UART
-	help
-	  Allow a module to protect packets on one named UART interface. A bounded
-	  receive worker runs the codec outside interrupt context.
-
-config KFSW_CSP_UART_CODEC_STACK_SIZE
-	int "UART codec receive stack"
-	depends on KFSW_CSP_UART_CODEC
-	default 3072
-	range 1024 8192
-
-config KFSW_CSP_UART_CODEC_QUEUE_DEPTH
-	int "Queued UART packets awaiting their codec"
-	depends on KFSW_CSP_UART_CODEC
-	default 4
-	range 1 16
-
-config KFSW_CSP_UART_CODEC_PRIORITY
-	int "UART codec receive priority"
-	depends on KFSW_CSP_UART_CODEC
-	default 3
-	range 1 15
-
-menuconfig KFSW_CSP_CAN
-	bool "CSP over CAN"
-	depends on CAN
-	# libcsp's CAN driver waits on k_event.
-	select EVENTS
-	help
-	  Register a CAN controller as a CSP interface. libcsp splits packets
-	  across CAN frames. The controller comes from the kfsw,csp-can chosen
-	  node; on native_sim it can be a SocketCAN interface.
-
-if KFSW_CSP_CAN
-
-config KFSW_CSP_CAN_INTERFACE_NAME
-	string "CAN interface name"
-	default "CAN"
-	help
-	  Name libcsp knows this interface by, and what a route table entry
-	  refers to. At most nine characters, which is the pinned text parser's
-	  limit.
-
-config KFSW_CSP_CAN_BITRATE
-	int "CAN bitrate in bits per second"
-	default 500000
-	help
-	  Both ends of a CAN bus must agree on this. Only 125000, 250000,
-	  500000, 800000 and 1000000 are selectable at runtime; a build may
-	  start at any of them.
-
-config KFSW_CSP_CAN_PREFIX_LENGTH
-	int "CAN interface address prefix length"
-	default 5 if KFSW_CSP_VERSION_1
-	default 14
-	range 0 5 if KFSW_CSP_VERSION_1
-	range 0 14
-	help
-	  Prefix length over the CSP node identifier, which has 5 bits in CSP 1
-	  and 14 in CSP 2. The full width addresses one exact node; 0 makes
-	  this interface the default route.
-
-endif # KFSW_CSP_CAN
+rsource "Kconfig.can"
 
 config KFSW_CSP_CLOCK_RTC
 	bool "Keep the time in the RTC instead of RAM"
@@ -367,6 +100,7 @@ config KFSW_CSP_CLOCK_FLOOR
 
 config KFSW_CSP_ROUTER_STACK_SIZE
 	int "CSP router thread stack size"
+	range 1024 16384
 	default 2048
 
 config KFSW_CSP_ROUTER_PRIORITY

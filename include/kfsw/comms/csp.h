@@ -83,15 +83,9 @@ struct kfsw_csp_info {
  * out in each service.
  */
 #if CONFIG_KFSW_CSP_HMAC_REQUIRE
-/* Parameter writes are not covered. That server binds a callback rather than a
- * socket, which is how libparam offers it, and libcsp reads the requirement
- * from the socket. Writing a parameter reaches the recovery budget, the
- * watchdog intervals, the routes and the limits, so an image built this way is
- * less protected than it looks. Wrapping the radio interface is what closes
- * it, because the question becomes which link a packet came in on rather than
- * which service was listening.
+/* Socket options do not reach callbacks. PARAM checks for a verified payload
+ * in its callback. The CSP header, including the source node, is outside the tag.
  */
-#warning "Requiring authentication does not cover remote parameter writes"
 #define KFSW_CSP_AUTHENTICATED_SOCKET CSP_SO_HMACREQ
 #else
 #define KFSW_CSP_AUTHENTICATED_SOCKET 0U
@@ -139,6 +133,10 @@ struct kfsw_csp_route_info {
 	const char *interface_name; /**< Link the packet leaves by. */
 	uint16_t via;               /**< Link-layer next hop, meaningful only when has_via. */
 	bool has_via;               /**< The entry has a next hop. */
+	/** True when lookup finds more than one outgoing link for this address.
+	 * Static route visitors report individual entries and leave this false.
+	 */
+	bool multiple_interfaces;
 };
 
 typedef bool (*kfsw_csp_interface_visitor_t)(const struct kfsw_csp_interface_info *interface_info,
@@ -230,7 +228,7 @@ void kfsw_csp_visit_routes(kfsw_csp_route_visitor_t visitor, void *context);
  * Local loopback and connected subnets precede the longest matching static
  * prefix; default interfaces are the fallback. When several links carry the
  * same destination, returns the first connected/default interface or the last
- * matching static entry, as libcsp's lookup does. This is a route observation,
+ * matching static entry and sets the multiple_interfaces flag. This is a route observation,
  * not proof of delivery. Interface names remain owned by libcsp.
  *
  * Returns 0 on success, -ENOENT when no route or interface matches,
@@ -321,12 +319,15 @@ int kfsw_csp_interface_stats_read(uint16_t node, const char *name, uint32_t time
 				  struct kfsw_csp_interface_stats *stats);
 
 struct kfsw_csp_clock {
-	int32_t seconds;
-	uint32_t nanoseconds;
+	int32_t seconds;      /**< Unix seconds from zero through INT32_MAX. */
+	uint32_t nanoseconds; /**< Fraction of a second, 0 to 999999999. */
 };
 
 /**
  * @brief Read this node's RTC clock.
+ *
+ * A missing or unrepresentable reading returns zero in both fields.
+ * The underlying platform clock may have a wider range.
  */
 void kfsw_csp_clock_get(struct kfsw_csp_clock *clock);
 
@@ -338,8 +339,9 @@ bool kfsw_csp_clock_is_set(const struct kfsw_csp_clock *clock);
 /**
  * @brief Set this node's RTC clock.
  *
- * Returns 0 on success, -ENOTSUP where the composition carries no real-time
- * clock, and -EINVAL for a time the platform will not accept.
+ * Returns 0 on success, -EINVAL for a missing or invalid value, -ENOTSUP
+ * when the clock is unavailable, or -EIO for other clock failures.
+ * Incoming CMP writes outside the public clock range are dropped.
  */
 int kfsw_csp_clock_set(const struct kfsw_csp_clock *clock);
 
@@ -348,7 +350,9 @@ int kfsw_csp_clock_set(const struct kfsw_csp_clock *clock);
  *
  * Returns 0 and fills @p clock, or a negative errno: -EINVAL for node 0 or an
  * address from KFSW_CSP_BROADCAST_ADDRESS up. A node whose clock was never set
- * answers zero seconds.
+ * answers zero seconds. Before router start this returns -ENETDOWN.
+ * A mismatched reply or an unrepresentable timestamp returns -EBADMSG
+ * and leaves @p clock unchanged.
  */
 int kfsw_csp_clock_read(uint16_t node, uint32_t timeout_ms, struct kfsw_csp_clock *clock);
 
@@ -356,8 +360,9 @@ int kfsw_csp_clock_read(uint16_t node, uint32_t timeout_ms, struct kfsw_csp_cloc
  * @brief Set another node's clock.
  *
  * @p clock is filled with the time the node reads back after setting it. The
- * link delay is not compensated. -EINVAL for node 0 or an address from
- * KFSW_CSP_BROADCAST_ADDRESS up.
+ * link delay is not compensated. An unset clock or a nanosecond field of one
+ * second or more returns -EINVAL. The address, router and reply checks from
+ * kfsw_csp_clock_read() also apply.
  */
 int kfsw_csp_clock_write(uint16_t node, uint32_t timeout_ms, struct kfsw_csp_clock *clock);
 
@@ -387,7 +392,7 @@ struct kfsw_csp_identity {
  *
  * @retval CSP_ERR_NONE The node answered.
  * @retval CSP_ERR_INVAL CSP is not running, @p identity is NULL, or the
- *                       address is out of range.
+ *                       address is out of range, or the reply is inconsistent.
  * @retval CSP_ERR_TIMEDOUT No answer arrived in time.
  */
 int kfsw_csp_identify(uint16_t node, uint32_t timeout_ms, struct kfsw_csp_identity *identity);
