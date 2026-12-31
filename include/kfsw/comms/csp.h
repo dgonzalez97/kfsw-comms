@@ -15,6 +15,7 @@ extern "C" {
 #endif
 
 struct csp_packet_s;
+struct csp_socket_s;
 /**
  * Actual ingress of a received packet, valid until the caller frees it.
  * Call only for packets returned by csp_read/csp_recvfrom, after CSP security
@@ -218,6 +219,23 @@ int kfsw_csp_start(void);
 
 /** Copy the current local CSP identity information. Returns 0, or -EINVAL when @p info is NULL. */
 int kfsw_csp_get_info(struct kfsw_csp_info *info);
+
+/**
+ * @brief Open a server port.
+ *
+ * Clears the socket, sets its options, listens and binds. On an error the socket
+ * is closed and the call can be repeated. The caller keeps two starts of the same
+ * socket apart.
+ *
+ * @param socket Socket to open; it must stay valid while the port is in use.
+ * @param port CSP port to serve.
+ * @param options CSP_SO_ socket options.
+ * @retval 0 The port accepts connections.
+ * @retval -EACCES CSP is not initialized or the router is not running.
+ * @retval -EIO The socket could not listen.
+ * @retval -EADDRINUSE The port could not be bound.
+ */
+int kfsw_csp_listen(struct csp_socket_s *socket, uint8_t port, uint32_t options);
 
 /**
  * @brief Call @p visitor for each registered interface, under libcsp's lock.

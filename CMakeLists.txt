@@ -5,6 +5,7 @@ if(CONFIG_KFSW_CSP)
 
     set(kfsw_comms_sources
         src/csp.c
+        src/csp_listen.c
     )
 
     if(CONFIG_KFSW_CSP_KISS_UART)
