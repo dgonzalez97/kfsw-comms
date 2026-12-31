@@ -23,7 +23,6 @@ struct kfsw_uart_irq {
 	struct k_sem slot_free;
 	struct k_timer deadline_timer;
 	struct k_work rx_work;
-	struct kfsw_uart_frame staging;
 	struct kfsw_uart_frame frames[CONFIG_KFSW_CSP_UART_TX_QUEUE_DEPTH];
 	uint8_t rx_data[CONFIG_KFSW_CSP_UART_RX_BATCH_SIZE];
 	size_t head;
@@ -55,6 +54,8 @@ struct kfsw_uart_irq {
 
 int kfsw_uart_irq_open(struct kfsw_uart_irq *transport, const struct device *device,
 		       csp_iface_t *iface);
+bool kfsw_uart_irq_lock_sender(struct kfsw_uart_irq *transport, struct k_mutex *lock,
+			       k_timeout_t timeout, int from_me);
 int kfsw_uart_irq_send(csp_iface_t *iface, uint16_t via, csp_packet_t *packet, int from_me);
 
 #endif

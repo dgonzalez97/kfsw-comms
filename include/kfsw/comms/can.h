@@ -33,7 +33,7 @@ extern "C" {
 struct kfsw_can_info {
 	/** Interface name as libcsp knows it, empty when not opened. */
 	char interface_name[KFSW_CAN_INTERFACE_NAME_SIZE];
-	/** Bitrate currently applied, in bits per second. */
+	/** Bitrate in bits per second, pending before open and zero if rollback failed. */
 	uint32_t bitrate;
 	/** CSP address this interface answers for. */
 	uint16_t address;
@@ -42,10 +42,12 @@ struct kfsw_can_info {
 	/** True once the controller is open and handed to libcsp. */
 	bool ready;
 	/**
-	 * False while the controller refuses to start, for example because the bus
-	 * is shorted. The start is tried again about once a second.
+	 * False while the controller is stopped. libcsp retries an initial start
+	 * failure about once a second.
 	 */
 	bool started;
+	/** Failed bitrate rollback. Retry before routing or restart the node. */
+	bool restart_required;
 	/** Wrapping idle-inclusive RX progress; freezes when the receiver stalls. */
 	uint32_t rx_passes;
 };
@@ -86,22 +88,25 @@ bool kfsw_can_bitrate_supported(uint32_t bitrate);
 /**
  * @brief Apply a new bitrate, restarting the controller.
  *
- * An unchanged bitrate succeeds without restarting. Before the controller is
- * open, the value is kept for the next open. A change to an open controller is
- * refused while the CSP router runs. Callers must serialize changes with
- * interface users and router startup.
+ * Before open, keep the value for the next open. An unchanged bitrate succeeds
+ * without restarting. The interface and its routes remain registered during
+ * retiming. Router startup waits for the change. Callers using libcsp directly
+ * must keep transmitters idle until the router starts.
  *
- * Returns 0 on success, -EINVAL for an unsupported bitrate, -EBUSY when the
- * router is running, -EIO when stopping fails, or a negative errno if reopening
- * fails.
+ * Returns 0 on success, -EINVAL for an unsupported bitrate, -EBUSY while the
+ * router runs or libcsp retries initial startup, or the controller error. If
+ * the previous bitrate cannot be restored, CAN stays stopped and
+ * kfsw_can_info::restart_required is true. Other interfaces can still route.
  */
 int kfsw_can_set_bitrate(uint32_t bitrate);
 
 /**
  * @brief Ping a peer whose route leaves through the CAN interface.
  *
- * Returns CSP_ERR_NOTSUP when the route to the peer is not CAN, or the peer is
- * this node and the ping would never reach the bus.
+ * Returns CSP_ERR_INVAL for a zero or broadcast address, a missing controller
+ * or result. Returns CSP_ERR_BUSY if local startup is pending or the controller
+ * needs a restart, and CSP_ERR_NOTSUP for a local peer or if CAN is not the
+ * sole outgoing link. The reply may take a different return path.
  */
 int kfsw_can_test_peer(uint16_t peer, uint32_t timeout_ms, struct kfsw_can_test_result *result);
 

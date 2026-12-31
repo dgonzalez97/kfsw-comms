@@ -8,8 +8,10 @@
 #include "uart_irq.h"
 #include "uart_link.h"
 
-/* PROVISIONAL: bound PL011 software callbacks to one FIFO service per callback. */
+/* Limit PL011 software callbacks to one FIFO service each. */
 #define TX_RETRY_MS 1
+/* Bound the driver's loop while interrupts are masked, even with a deep FIFO. */
+#define TX_FIFO_CHUNK_SIZE 32U
 
 #define KISS_FEND 0xc0U
 #define KISS_FESC 0xdbU
@@ -104,7 +106,13 @@ static void transmit_irq(struct kfsw_uart_irq *transport)
 			return;
 		}
 		if (owner == KFSW_UART_TX_QUARANTINE) {
+			int idle = uart_irq_tx_complete(transport->device);
+
 			uart_irq_tx_disable(transport->device);
+			if (idle == 1) {
+				(void)atomic_cas(transport->tx_owner, KFSW_UART_TX_QUARANTINE,
+						 KFSW_UART_TX_FREE);
+			}
 			return;
 		}
 	}
@@ -112,7 +120,7 @@ static void transmit_irq(struct kfsw_uart_irq *transport)
 	k_spinlock_key_t key = k_spin_lock(&transport->lock);
 	struct kfsw_uart_frame *frame = &transport->frames[transport->head];
 
-	/* A thread-context callback is the PL011 software kick, not a hardware IRQ. */
+	/* PL011 can invoke the callback directly from the sending thread. */
 	if (!k_is_in_isr()) {
 		transport->retry_tx = true;
 	}
@@ -125,11 +133,12 @@ static void transmit_irq(struct kfsw_uart_irq *transport)
 		int ready = uart_irq_tx_ready(transport->device);
 
 		if (ready > 0) {
-			int sent =
-				uart_fifo_fill(transport->device, &frame->data[transport->offset],
-					       (int)(frame->length - transport->offset));
+			size_t remaining = frame->length - transport->offset;
+			int requested = (int)MIN(remaining, TX_FIFO_CHUNK_SIZE);
+			int sent = uart_fifo_fill(transport->device,
+						  &frame->data[transport->offset], requested);
 
-			if (sent <= 0 || (size_t)sent > frame->length - transport->offset) {
+			if (sent <= 0 || sent > requested) {
 				fail_tx(transport, sent < 0 ? sent : -EIO);
 			} else {
 				transport->offset += (size_t)sent;
@@ -147,12 +156,13 @@ static void transmit_irq(struct kfsw_uart_irq *transport)
 			k_sem_give(&transport->slot_free);
 			transport->offset = 0U;
 			if (transport->count == 0U) {
+				k_timer_stop(&transport->deadline_timer);
+				uart_irq_tx_disable(transport->device);
+				/* A link probe can enable TX as soon as the owner is free. */
 				if (transport->tx_owner != NULL) {
 					(void)atomic_cas(transport->tx_owner, KFSW_UART_TX_CSP,
 							 KFSW_UART_TX_FREE);
 				}
-				k_timer_stop(&transport->deadline_timer);
-				uart_irq_tx_disable(transport->device);
 			} else {
 				int64_t remaining = transport->frames[transport->head].deadline -
 						    (int64_t)kfsw_time_monotonic_ms();
@@ -168,19 +178,17 @@ static void transmit_irq(struct kfsw_uart_irq *transport)
 			fail_tx(transport, complete);
 		}
 	}
-	if (transport->retry_tx) {
+	if (transport->retry_tx && transport->count > 0U) {
 		/* End PL011's callback loop before waiting for FIFO space or wire idle. */
 		uart_irq_tx_disable(transport->device);
-		if (transport->count > 0U) {
-			k_ticks_t now = k_uptime_ticks();
-			k_ticks_t next = now + k_ms_to_ticks_ceil32(TX_RETRY_MS);
-			k_ticks_t expires = k_timer_expires_ticks(&transport->deadline_timer);
+		k_ticks_t now = k_uptime_ticks();
+		k_ticks_t next = now + k_ms_to_ticks_ceil32(TX_RETRY_MS);
+		k_ticks_t expires = k_timer_expires_ticks(&transport->deadline_timer);
 
-			/* RX notifications must not postpone an already pending TX retry. */
-			if (expires <= now || expires > next) {
-				k_timer_start(&transport->deadline_timer, K_TIMEOUT_ABS_TICKS(next),
-					      K_NO_WAIT);
-			}
+		/* RX notifications must not postpone an already pending TX retry. */
+		if (expires <= now || expires > next) {
+			k_timer_start(&transport->deadline_timer, K_TIMEOUT_ABS_TICKS(next),
+				      K_NO_WAIT);
 		}
 	}
 	k_spin_unlock(&transport->lock, key);
@@ -259,10 +267,12 @@ static bool queue_full(struct kfsw_uart_irq *transport)
 	return full;
 }
 
-/* Take the encoder lock. A local sender also waits for room in the queue; the
- * router must keep going. Returns false when the lock was not taken in time.
+/* Take a sender's lock. A local sender also waits for room in the queue, without
+ * the lock; the router must keep going. Returns false when the lock was not taken
+ * in time.
  */
-static bool lock_encoder(struct kfsw_uart_irq *transport, int from_me)
+bool kfsw_uart_irq_lock_sender(struct kfsw_uart_irq *transport, struct k_mutex *lock,
+			       k_timeout_t timeout, int from_me)
 {
 	bool may_wait = from_me && k_current_get() != kfsw_csp_router_thread;
 	k_timepoint_t end = sys_timepoint_calc(K_MSEC(CONFIG_KFSW_CSP_UART_TX_SLOT_WAIT_MS));
@@ -273,15 +283,13 @@ static bool lock_encoder(struct kfsw_uart_irq *transport, int from_me)
 			may_wait =
 				k_sem_take(&transport->slot_free, sys_timepoint_timeout(end)) == 0;
 		}
-		if (k_mutex_lock(&transport->encoder_lock,
-				 K_MSEC(CONFIG_KFSW_CSP_UART_TX_CALLER_WAIT_MS)) != 0) {
+		if (k_mutex_lock(lock, timeout) != 0) {
 			return false;
 		}
-		/* Frames are only added under this lock, so the room cannot be lost now. */
 		if (!may_wait || !queue_full(transport)) {
 			return true;
 		}
-		k_mutex_unlock(&transport->encoder_lock);
+		k_mutex_unlock(lock);
 	}
 }
 
@@ -293,20 +301,31 @@ int kfsw_uart_irq_send(csp_iface_t *iface, uint16_t via, csp_packet_t *packet, i
 	bool start_tx = false;
 
 	ARG_UNUSED(via);
-	if (k_is_in_isr() || !lock_encoder(transport, from_me)) {
+	/* Frames are only added under this lock, so room found with it stays. */
+	if (k_is_in_isr() ||
+	    !kfsw_uart_irq_lock_sender(transport, &transport->encoder_lock,
+				       K_MSEC(CONFIG_KFSW_CSP_UART_TX_CALLER_WAIT_MS), from_me)) {
 		atomic_inc(&transport->rejected);
 		return CSP_ERR_TX;
 	}
 	if (transport->tx_owner != NULL &&
-	    atomic_get(transport->tx_owner) == KFSW_UART_TX_QUARANTINE &&
-	    uart_irq_tx_complete(transport->device) == 1) {
-		(void)atomic_cas(transport->tx_owner, KFSW_UART_TX_QUARANTINE, KFSW_UART_TX_FREE);
+	    atomic_get(transport->tx_owner) == KFSW_UART_TX_QUARANTINE) {
+		/* Only the callback may confirm idle. PL011 can call it synchronously. */
+		uart_irq_tx_enable(transport->device);
 	}
+	/* encoder_lock serializes all producers. A completion advances head and
+	 * decrements count together, keeping the free tail fixed even on wrap.
+	 * The ISR cannot consume this frame until count increases. A fault
+	 * discards the queue and prevents publication below.
+	 */
 	key = k_spin_lock(&transport->lock);
 	bool available = !transport->faulted && transport->count < ARRAY_SIZE(transport->frames);
+	size_t tail = (transport->head + transport->count) % ARRAY_SIZE(transport->frames);
 	k_spin_unlock(&transport->lock, key);
 	if (available) {
-		result = encode_frame(&transport->staging, packet);
+		struct kfsw_uart_frame *frame = &transport->frames[tail];
+
+		result = encode_frame(frame, packet);
 		if (result == CSP_ERR_NONE) {
 			key = k_spin_lock(&transport->lock);
 			bool took_owner = false;
@@ -328,12 +347,8 @@ int kfsw_uart_irq_send(csp_iface_t *iface, uint16_t via, csp_packet_t *packet, i
 				}
 				result = CSP_ERR_TX;
 			} else {
-				size_t tail = (transport->head + transport->count) %
-					      ARRAY_SIZE(transport->frames);
-
-				transport->staging.deadline = (int64_t)kfsw_time_monotonic_ms() +
-							      CONFIG_KFSW_CSP_UART_TX_DEADLINE_MS;
-				transport->frames[tail] = transport->staging;
+				frame->deadline = (int64_t)kfsw_time_monotonic_ms() +
+						  CONFIG_KFSW_CSP_UART_TX_DEADLINE_MS;
 				if (transport->count++ == 0U) {
 					start_tx = true;
 					k_timer_start(&transport->deadline_timer,

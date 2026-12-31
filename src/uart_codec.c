@@ -6,11 +6,18 @@
 #include <csp/csp_buffer.h>
 #include <kfsw/comms/csp.h>
 #include <kfsw/comms/uart_codec.h>
+#if CONFIG_KFSW_CSP_UART_IRQ_TRANSPORT
+#include "uart_irq.h"
+#endif
 
 static const struct kfsw_uart_codec *codec;
 static char selected[CSP_IFLIST_NAME_MAX];
 static csp_iface_t *bound;
 static nexthop_t original_tx;
+/* Held from encoding to the link queue. A codec may number its packets, and the
+ * peer drops one that arrives after a later one as a replay.
+ */
+static K_MUTEX_DEFINE(order_lock);
 K_MSGQ_DEFINE(codec_packets, sizeof(csp_packet_t *), CONFIG_KFSW_CSP_UART_CODEC_QUEUE_DEPTH,
 	      sizeof(void *));
 BUILD_ASSERT(CONFIG_KFSW_CSP_UART_CODEC_PRIORITY > CONFIG_KFSW_CSP_ROUTER_PRIORITY &&
@@ -46,10 +53,24 @@ K_THREAD_DEFINE(kfsw_uart_codec_rx, CONFIG_KFSW_CSP_UART_CODEC_STACK_SIZE, recei
 
 static int transmit(csp_iface_t *iface, uint16_t via, csp_packet_t *packet, int from_me)
 {
-	int result = codec->encode(packet);
+	int result;
 
+#if CONFIG_KFSW_CSP_UART_IRQ_TRANSPORT
+	if (original_tx == kfsw_uart_irq_send) {
+		/* Wait for room before the lock, or the router would wait too. */
+		(void)kfsw_uart_irq_lock_sender(iface->driver_data, &order_lock, K_FOREVER,
+						from_me);
+		from_me = 0;
+	} else
+#endif
+	{
+		k_mutex_lock(&order_lock, K_FOREVER);
+	}
+	result = codec->encode(packet);
 	/* libcsp frees rejected TX packets; the next-hop call frees accepted ones. */
-	return result == 0 ? original_tx(iface, via, packet, from_me) : CSP_ERR_TX;
+	result = result == 0 ? original_tx(iface, via, packet, from_me) : CSP_ERR_TX;
+	k_mutex_unlock(&order_lock);
+	return result;
 }
 
 int kfsw_uart_codec_register(const char *name, const struct kfsw_uart_codec *implementation)
