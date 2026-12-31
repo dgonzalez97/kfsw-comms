@@ -134,8 +134,14 @@ table size and then loads it. The strict check accepts only
 `addr[/mask] NAME[ via]` entries separated by commas, with unsigned decimal
 numbers inside this CSP version's address and netmask limits. It rejects a
 negative netmask, an out-of-range via address and text after an entry, all of
-which libcsp's own parser lets through. Both checks must count the same entries. An unknown interface or a bad entry fails initialization, and if
-the loaded table doesn't match the checked one the table is cleared.
+which libcsp's own parser lets through. Both checks must count the same entries. A bad entry fails initialization, and if
+the loaded table doesn't match the checked one the table is cleared. An unknown
+interface also fails it, unless a link did not open: then the entries that name
+no registered interface are left out, and the others are loaded.
+
+Each link is opened on its own. `kfsw_csp_info` counts the links that failed and
+the routes that were left out. Initialization fails only when no configured link
+opened.
 
 Routes can't be changed while the router runs. The application can replace
 the compiled table with `kfsw_csp_route_table_apply()` after initialization and

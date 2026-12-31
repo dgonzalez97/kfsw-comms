@@ -9,6 +9,7 @@
 #if CONFIG_KFSW_CSP_UART_IRQ_TRANSPORT
 #include "uart_irq.h"
 #endif
+#include "uart_internal.h"
 
 static const struct kfsw_uart_codec *codec;
 static char selected[CSP_IFLIST_NAME_MAX];
@@ -89,9 +90,9 @@ int kfsw_uart_codec_register(const char *name, const struct kfsw_uart_codec *imp
 	return 0;
 }
 
-int kfsw_uart_codec_check(void)
+bool kfsw_uart_codec_selects(const char *name)
 {
-	return codec != NULL && bound == NULL ? -ENODEV : 0;
+	return codec == NULL || strcmp(name, selected) == 0;
 }
 
 int kfsw_uart_codec_attach(csp_iface_t *iface)

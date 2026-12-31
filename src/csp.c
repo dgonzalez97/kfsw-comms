@@ -104,6 +104,8 @@ const char *kfsw_csp_packet_ingress(const csp_packet_t *packet)
 static bool initialized;
 static bool stack_initialized;
 static bool router_running;
+static uint8_t failed_links;
+static uint8_t skipped_routes;
 static kfsw_csp_clock_authorizer_t clock_authorizer;
 K_MUTEX_DEFINE(kfsw_csp_lifecycle_lock);
 
@@ -238,16 +240,66 @@ static int check_route_table(const char *route_table, size_t *entry_count)
 	return CSP_ERR_NONE;
 }
 
+/* Copy the entries whose link is registered. Returns the number left out. The
+ * table must have passed the syntax check, which also bounds its length.
+ */
+static uint8_t copy_usable_routes(const char *table, char *usable)
+{
+	uint8_t skipped = 0U;
+	size_t used = 0U;
+
+	for (;;) {
+		const size_t length = strcspn(table, ",");
+		const char *name = strchr(table, ' ') + 1;
+		char link[CSP_IFLIST_NAME_MAX] = {0};
+
+		memcpy(link, name, route_name_length(name));
+		if (csp_iflist_get_by_name(link) == NULL) {
+			skipped++;
+		} else {
+			if (used > 0U) {
+				usable[used++] = ',';
+			}
+			memcpy(&usable[used], table, length);
+			used += length;
+		}
+		if (table[length] == '\0') {
+			break;
+		}
+		table += length + 1U;
+	}
+	usable[used] = '\0';
+	return skipped;
+}
+
 /* Called only before the router starts. */
 static int load_route_table(const char *route_table)
 {
+	char usable[KFSW_CSP_ROUTE_TABLE_MAX_LENGTH + 1U];
 	size_t expected_entries;
-	int result = check_route_table(route_table, &expected_entries);
+	uint8_t skipped = 0U;
+	int result;
 
+	/* A name that is unknown because its link failed must not cost the other
+	 * routes. With every link open it is a mistake, and refused below. */
+	if (failed_links > 0U) {
+		result = kfsw_csp_route_table_syntax_check(route_table, NULL);
+		if (result != CSP_ERR_NONE) {
+			return result;
+		}
+		skipped = copy_usable_routes(route_table, usable);
+		if (usable[0] == '\0') {
+			return CSP_ERR_DRIVER;
+		}
+		route_table = usable;
+	}
+
+	result = check_route_table(route_table, &expected_entries);
 	if (result != CSP_ERR_NONE) {
 		return result;
 	}
 
+	skipped_routes = skipped;
 	csp_rtable_clear();
 	result = csp_rtable_load(route_table);
 	if (result < 0 || (size_t)result != expected_entries) {
@@ -287,7 +339,53 @@ static int configure_routes(void)
 		route_table = "0/0 LOOP";
 	}
 
-	return load_route_table(route_table);
+	int result = load_route_table(route_table);
+
+	if (result == CSP_ERR_DRIVER) {
+		/* No compiled route is usable. The links that opened still work for
+		 * their own subnets and for a stored table. */
+		size_t entries = 0U;
+
+		(void)kfsw_csp_route_table_syntax_check(route_table, &entries);
+		skipped_routes = (uint8_t)entries;
+		csp_rtable_clear();
+		return CSP_ERR_NONE;
+	}
+	return result;
+}
+
+/* Open every configured link, whatever happens to the others. */
+static int open_links(void)
+{
+	uint8_t open_count = 0U;
+	int first_error = CSP_ERR_NONE;
+
+	failed_links = 0U;
+#if CONFIG_KFSW_CSP_KISS_UART
+	first_error = kfsw_uart_open_all(&open_count, &failed_links);
+#endif
+
+#if CONFIG_KFSW_CSP_CAN
+	if (kfsw_can_open() == 0) {
+		open_count++;
+	} else {
+		failed_links++;
+		first_error = first_error != CSP_ERR_NONE ? first_error : CSP_ERR_DRIVER;
+	}
+#endif
+
+#if CONFIG_KFSW_CSP_ZMQ
+	const int zmq_result = kfsw_zmq_open();
+
+	if (zmq_result == CSP_ERR_NONE) {
+		open_count++;
+	} else {
+		failed_links++;
+		first_error = first_error != CSP_ERR_NONE ? first_error : zmq_result;
+	}
+#endif
+
+	return open_count == 0U ? first_error : CSP_ERR_NONE;
 }
 
 static void kfsw_csp_router(void *arg1, void *arg2, void *arg3)
@@ -405,27 +503,11 @@ static int initialize(void)
 		return CSP_ERR_INVAL;
 	}
 
-#if CONFIG_KFSW_CSP_KISS_UART
-	result = kfsw_uart_open_all();
+	/* Open before loading routes that name these interfaces. */
+	result = open_links();
 	if (result != CSP_ERR_NONE) {
 		return result;
 	}
-#endif
-
-#if CONFIG_KFSW_CSP_CAN
-	/* Open before loading routes that name this interface. */
-	result = kfsw_can_open();
-	if (result != 0) {
-		return CSP_ERR_DRIVER;
-	}
-#endif
-
-#if CONFIG_KFSW_CSP_ZMQ
-	result = kfsw_zmq_open();
-	if (result != CSP_ERR_NONE) {
-		return result;
-	}
-#endif
 
 	configure_loopback_address();
 
@@ -490,6 +572,8 @@ int kfsw_csp_get_info(struct kfsw_csp_info *info)
 	info->free_buffers = initialized ? csp_buffer_remaining() : 0;
 	info->libcsp = KFSW_LIBCSP_REVISION;
 	info->protocol = csp_conf.version;
+	info->failed_links = failed_links;
+	info->skipped_routes = skipped_routes;
 	k_mutex_unlock(&kfsw_csp_lifecycle_lock);
 	return 0;
 }
